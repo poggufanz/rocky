@@ -189,7 +189,7 @@ fn warnings_cover_health_and_conn() {
         m.warnings(&crate::clock::utc_hhmm),
         vec![Msg::ConnDisconnected]
     );
-    assert_eq!(en(&Msg::ConnDisconnected), "daemon disconnected.");
+    assert_eq!(en(&Msg::ConnDisconnected), "Local service isn't connected.");
     m.set_conn(Conn::Connected);
     assert!(m.warnings(&crate::clock::utc_hhmm).is_empty());
 }

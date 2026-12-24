@@ -7,7 +7,7 @@ use gpui::{AnyElement, Div, FontWeight, MouseButton, SharedString, div, px, rela
 use crate::i18n::{UiLang, workspace_text};
 use crate::ui::theme::{HairlineExt, ThemeMode, ThemePalette};
 use crate::ui::tooltip::{
-    TOOLTIP_URL_MAX_W_PX, TooltipPlacement, TooltipRow, TooltipSpec, with_rocky_tooltip,
+    TOOLTIP_URL_MAX_W_PX, TooltipPlacement, TooltipRow, TooltipSpec, mono_font, with_rocky_tooltip,
 };
 
 /// Maximum characters for a shortened general web URL title before appending `…`.
@@ -87,6 +87,9 @@ pub struct RepoDisplay {
 pub enum TextPart<'a> {
     Plain(&'a str),
     Url(&'a str),
+    /// Short backtick-wrapped span (`` `auditId` ``); the backticks themselves
+    /// are consumed, only the inner text is carried.
+    InlineCode(&'a str),
 }
 
 /// Segment returned by [`split_inline_urls_and_paths`].
@@ -95,6 +98,9 @@ pub enum InlineTargetPart<'a> {
     Plain(&'a str),
     Url(&'a str),
     Path(&'a str),
+    /// Short backtick-wrapped span (`` `auditId` ``); the backticks themselves
+    /// are consumed, only the inner text is carried.
+    InlineCode(&'a str),
 }
 
 /// Text styling options for [`inline_url_or_path_text`].
@@ -964,15 +970,94 @@ fn trim_trailing_url_punctuation(mut url: &str) -> &str {
     url
 }
 
+/// Maximum characters inside a backtick span still rendered as inline code.
+const INLINE_CODE_MAX_CHARS: usize = 48;
+
+/// Whether `text` holds at least one paired single-backtick span.
+pub fn contains_backticked_span(text: &str) -> bool {
+    let Some(open) = text.find('`') else {
+        return false;
+    };
+    text[open + 1..].contains('`')
+}
+
+/// Splits one plain run into plain and inline-code segments. A span is inline
+/// code when its backtick pair encloses short, single-line, non-empty text;
+/// unmatched or over-long backticks stay plain prose.
+fn push_text_parts<'a>(parts: &mut Vec<TextPart<'a>>, text: &'a str) {
+    let mut rest = text;
+    loop {
+        let Some(open_rel) = rest.find('`') else {
+            if !rest.is_empty() {
+                parts.push(TextPart::Plain(rest));
+            }
+            return;
+        };
+        let after_open = &rest[open_rel + 1..];
+        let Some(close_rel) = after_open.find('`') else {
+            parts.push(TextPart::Plain(rest));
+            return;
+        };
+        let inner = &after_open[..close_rel];
+        let inner_chars = inner.chars().count();
+        if inner.is_empty() || inner_chars > INLINE_CODE_MAX_CHARS || inner.contains(['\n', '\r']) {
+            // Not a code span: keep through the opening backtick as plain and
+            // rescan after it so a later pair can still match.
+            parts.push(TextPart::Plain(&rest[..=open_rel]));
+            rest = after_open;
+            continue;
+        }
+        if open_rel > 0 {
+            parts.push(TextPart::Plain(&rest[..open_rel]));
+        }
+        parts.push(TextPart::InlineCode(inner));
+        rest = &after_open[close_rel + 1..];
+    }
+}
+
+/// Splits one plain run into plain and inline-code segments (path-aware twin
+/// of [`push_text_parts`]).
+fn push_inline_target_parts<'a>(parts: &mut Vec<InlineTargetPart<'a>>, text: &'a str) {
+    let mut rest = text;
+    loop {
+        let Some(open_rel) = rest.find('`') else {
+            if !rest.is_empty() {
+                parts.push(InlineTargetPart::Plain(rest));
+            }
+            return;
+        };
+        let after_open = &rest[open_rel + 1..];
+        let Some(close_rel) = after_open.find('`') else {
+            parts.push(InlineTargetPart::Plain(rest));
+            return;
+        };
+        let inner = &after_open[..close_rel];
+        let inner_chars = inner.chars().count();
+        if inner.is_empty() || inner_chars > INLINE_CODE_MAX_CHARS || inner.contains(['\n', '\r']) {
+            parts.push(InlineTargetPart::Plain(&rest[..=open_rel]));
+            rest = after_open;
+            continue;
+        }
+        if open_rel > 0 {
+            parts.push(InlineTargetPart::Plain(&rest[..open_rel]));
+        }
+        parts.push(InlineTargetPart::InlineCode(inner));
+        rest = &after_open[close_rel + 1..];
+    }
+}
+
 /// Splits `text` into plain prose runs and inline URLs, keeping trailing punctuation
-/// like `.`, `,`, `)`, `]`, `;`, `:`, `'`, `"` outside the URL span.
+/// like `.`, `,`, `)`, `]`, `;`, `:`, `'`, `"` outside the URL span. A URL wrapped
+/// in a backtick pair consumes both backticks, and other short backtick spans become
+/// [`TextPart::InlineCode`] segments without their backticks.
 pub fn split_inline_urls(text: &str) -> Vec<TextPart<'_>> {
     if !contains_inline_url(text) {
-        return if text.is_empty() {
-            Vec::new()
-        } else {
-            vec![TextPart::Plain(text)]
-        };
+        if text.is_empty() {
+            return Vec::new();
+        }
+        let mut parts = Vec::new();
+        push_text_parts(&mut parts, text);
+        return parts;
     }
 
     let mut parts = Vec::new();
@@ -999,11 +1084,20 @@ pub fn split_inline_urls(text: &str) -> Vec<TextPart<'_>> {
             .unwrap_or(rest.len());
         let candidate = trim_trailing_url_punctuation(&rest[..raw_end]);
         if !candidate.is_empty() && format_url(candidate).is_some() {
-            if start > cursor {
-                parts.push(TextPart::Plain(&text[cursor..start]));
+            // Consume an enclosing backtick pair so no stray '`' hugs the chip.
+            let plain_end = if start > cursor && text.as_bytes().get(start - 1) == Some(&b'`') {
+                start - 1
+            } else {
+                start
+            };
+            if plain_end > cursor {
+                push_text_parts(&mut parts, &text[cursor..plain_end]);
             }
             parts.push(TextPart::Url(candidate));
             cursor = start + candidate.len();
+            if text.as_bytes().get(cursor) == Some(&b'`') && plain_end != start {
+                cursor += 1;
+            }
             search_from = cursor;
         } else {
             search_from = start + raw_end.max(1);
@@ -1014,7 +1108,7 @@ pub fn split_inline_urls(text: &str) -> Vec<TextPart<'_>> {
     }
 
     if cursor < text.len() {
-        parts.push(TextPart::Plain(&text[cursor..]));
+        push_text_parts(&mut parts, &text[cursor..]);
     }
     parts
 }
@@ -1109,11 +1203,12 @@ pub fn contains_inline_url_or_path(text: &str) -> bool {
 /// punctuation outside the chip span.
 pub fn split_inline_urls_and_paths(text: &str) -> Vec<InlineTargetPart<'_>> {
     if !contains_inline_url_or_path(text) {
-        return if text.is_empty() {
-            Vec::new()
-        } else {
-            vec![InlineTargetPart::Plain(text)]
-        };
+        if text.is_empty() {
+            return Vec::new();
+        }
+        let mut parts = Vec::new();
+        push_inline_target_parts(&mut parts, text);
+        return parts;
     }
 
     let mut parts = Vec::new();
@@ -1156,11 +1251,20 @@ pub fn split_inline_urls_and_paths(text: &str) -> Vec<InlineTargetPart<'_>> {
         };
 
         if let Some(part) = matched {
-            if start > cursor {
-                parts.push(InlineTargetPart::Plain(&text[cursor..start]));
+            // Consume an enclosing backtick pair so no stray '`' hugs the chip.
+            let plain_end = if start > cursor && text.as_bytes().get(start - 1) == Some(&b'`') {
+                start - 1
+            } else {
+                start
+            };
+            if plain_end > cursor {
+                push_inline_target_parts(&mut parts, &text[cursor..plain_end]);
             }
             parts.push(part);
             cursor = start + candidate.len();
+            if text.as_bytes().get(cursor) == Some(&b'`') && plain_end != start {
+                cursor += 1;
+            }
             search_from = cursor;
         } else {
             search_from = start + raw_end.max(1);
@@ -1171,7 +1275,7 @@ pub fn split_inline_urls_and_paths(text: &str) -> Vec<InlineTargetPart<'_>> {
     }
 
     if cursor < text.len() {
-        parts.push(InlineTargetPart::Plain(&text[cursor..]));
+        push_inline_target_parts(&mut parts, &text[cursor..]);
     }
     parts
 }
@@ -1207,14 +1311,14 @@ pub fn split_inline_urls_and_paths_with_known<'a>(
 /// Replaces inline URLs in a single-line string with their short titles and returns
 /// all extracted [`FormattedTarget`]s so callers can attach a full-URL tooltip.
 pub fn shorten_inline_urls_text(text: &str) -> (String, Vec<FormattedTarget>) {
-    if !contains_inline_url(text) {
+    if !contains_inline_url(text) && !contains_backticked_span(text) {
         return (text.to_string(), Vec::new());
     }
     let mut out = String::with_capacity(text.len());
     let mut targets = Vec::new();
     for part in split_inline_urls(text) {
         match part {
-            TextPart::Plain(s) => out.push_str(s),
+            TextPart::Plain(s) | TextPart::InlineCode(s) => out.push_str(s),
             TextPart::Url(raw) => {
                 if let Some(target) = format_url(raw) {
                     out.push_str(&target.short_title);
@@ -1233,14 +1337,14 @@ pub fn shorten_inline_urls_text(text: &str) -> (String, Vec<FormattedTarget>) {
 /// display form differs) so callers can attach full-target copyable tooltips.
 /// Non-path prose is preserved byte-for-byte.
 pub fn shorten_inline_targets_text(text: &str) -> (String, Vec<FormattedTarget>) {
-    if !contains_inline_url_or_path(text) {
+    if !contains_inline_url_or_path(text) && !contains_backticked_span(text) {
         return (text.to_string(), Vec::new());
     }
     let mut out = String::with_capacity(text.len());
     let mut targets = Vec::new();
     for part in split_inline_urls_and_paths(text) {
         match part {
-            InlineTargetPart::Plain(s) => out.push_str(s),
+            InlineTargetPart::Plain(s) | InlineTargetPart::InlineCode(s) => out.push_str(s),
             InlineTargetPart::Url(raw) => {
                 if let Some(target) = format_url(raw) {
                     out.push_str(&target.short_title);
@@ -1485,7 +1589,7 @@ pub(crate) fn inline_url_or_path_text_with_known(
     let has_known = known_path
         .map(str::trim)
         .is_some_and(|p| !p.is_empty() && text.contains(p));
-    if !has_known && !contains_inline_url_or_path(text) {
+    if !has_known && !contains_inline_url_or_path(text) && !contains_backticked_span(text) {
         return apply_text(div()).child(text.to_string());
     }
 
@@ -1499,9 +1603,14 @@ pub(crate) fn inline_url_or_path_text_with_known(
             continue;
         }
         let parts = split_inline_urls_and_paths_with_known(raw_line, known_path);
-        let has_target = parts
-            .iter()
-            .any(|p| matches!(p, InlineTargetPart::Url(_) | InlineTargetPart::Path(_)));
+        let has_target = parts.iter().any(|p| {
+            matches!(
+                p,
+                InlineTargetPart::Url(_)
+                    | InlineTargetPart::Path(_)
+                    | InlineTargetPart::InlineCode(_)
+            )
+        });
         if !has_target {
             block = block.child(apply_text(div().min_w_0()).child(raw_line.to_string()));
             continue;
@@ -1527,6 +1636,20 @@ pub(crate) fn inline_url_or_path_text_with_known(
                         };
                         row = row.child(token);
                     }
+                }
+                InlineTargetPart::InlineCode(code) => {
+                    row = row.child(
+                        apply_text(
+                            div()
+                                .flex_none()
+                                .whitespace_nowrap()
+                                .px(px(4.0))
+                                .rounded(px(4.0))
+                                .bg(rgb(theme.bg_surface_hover))
+                                .font_family(mono_font()),
+                        )
+                        .child(code.to_string()),
+                    );
                 }
                 InlineTargetPart::Url(raw_url) => {
                     if let Some(target) = format_url(raw_url) {
@@ -1956,7 +2079,7 @@ mod tests {
 
         let backticked = "Open `C:\\a b\\c.rs` please";
         let (short, targets) = shorten_inline_targets_text(backticked);
-        assert_eq!(short, "Open `c.rs` please");
+        assert_eq!(short, "Open c.rs please");
         assert_eq!(targets[0].tooltip_url, "C:\\a b\\c.rs");
 
         let assigned = r"launch --config=C:\Users\me\app\config.toml --verbose";
@@ -2032,5 +2155,90 @@ mod tests {
         );
         assert_eq!(bare.copy_target, None);
         assert!(bare.rows.len() == 1);
+    }
+
+    #[test]
+    fn backticked_url_and_path_chips_consume_surrounding_backticks() {
+        let url_text = "See `https://github.com/poggufanz/rocky` now";
+        assert_eq!(
+            split_inline_urls(url_text),
+            vec![
+                TextPart::Plain("See "),
+                TextPart::Url("https://github.com/poggufanz/rocky"),
+                TextPart::Plain(" now")
+            ]
+        );
+        let (short, targets) = shorten_inline_urls_text(url_text);
+        assert_eq!(short, "See poggufanz/rocky now");
+        assert_eq!(targets.len(), 1);
+
+        let path_text = r"Open `C:\Users\me\deep\proposals-audit.json` please";
+        assert_eq!(
+            split_inline_urls_and_paths(path_text),
+            vec![
+                InlineTargetPart::Plain("Open "),
+                InlineTargetPart::Path(r"C:\Users\me\deep\proposals-audit.json"),
+                InlineTargetPart::Plain(" please")
+            ]
+        );
+        let (short, targets) = shorten_inline_targets_text(path_text);
+        assert_eq!(short, "Open proposals-audit.json please");
+        assert!(!short.contains('`'));
+        assert_eq!(targets.len(), 1);
+        assert_eq!(
+            targets[0].tooltip_url,
+            r"C:\Users\me\deep\proposals-audit.json"
+        );
+
+        // Relative multi-segment path in backticks: no stray backtick remains.
+        let rel = "Read `crates/rocky-desk/src/ui/tooltip.rs` first";
+        let parts = split_inline_urls_and_paths(rel);
+        assert!(
+            parts
+                .iter()
+                .all(|p| !matches!(p, InlineTargetPart::Plain(s) if s.contains('`'))),
+            "stray backtick in parts: {parts:?}"
+        );
+    }
+
+    #[test]
+    fn short_backtick_spans_become_inline_code_without_backticks() {
+        let text = "Set `auditId` and `B_start` now";
+        assert_eq!(
+            split_inline_urls(text),
+            vec![
+                TextPart::Plain("Set "),
+                TextPart::InlineCode("auditId"),
+                TextPart::Plain(" and "),
+                TextPart::InlineCode("B_start"),
+                TextPart::Plain(" now")
+            ]
+        );
+        assert_eq!(
+            split_inline_urls_and_paths(text),
+            vec![
+                InlineTargetPart::Plain("Set "),
+                InlineTargetPart::InlineCode("auditId"),
+                InlineTargetPart::Plain(" and "),
+                InlineTargetPart::InlineCode("B_start"),
+                InlineTargetPart::Plain(" now")
+            ]
+        );
+        let (short, targets) = shorten_inline_targets_text(text);
+        assert_eq!(short, "Set auditId and B_start now");
+        assert!(targets.is_empty());
+
+        // Unmatched backtick stays plain prose.
+        assert_eq!(
+            split_inline_urls("a ` lone tick"),
+            vec![TextPart::Plain("a ` lone tick")]
+        );
+        // Over-long spans stay plain.
+        let long = format!("x `{}` y", "a".repeat(60));
+        assert!(
+            split_inline_urls(&long)
+                .iter()
+                .all(|p| matches!(p, TextPart::Plain(_)))
+        );
     }
 }

@@ -317,8 +317,10 @@ struct DeskView {
     /// Keyboard focus handle for the cards search input.
     search_focus: FocusHandle,
     activity_scroll: ScrollHandle,
+    rail_scroll: ScrollHandle,
     sidebar_scroll: ScrollHandle,
     timeline_scroll: ScrollHandle,
+    settings_scroll: ScrollHandle,
     onboarding_scroll: ScrollHandle,
     #[cfg(test)]
     last_onboarding_nav: Option<crate::ui::onboarding::OnboardingNavigation>,
@@ -374,6 +376,10 @@ struct DeskView {
     os_theme: ThemeMode,
     theme_mode: ThemeMode,
     theme_path: PathBuf,
+    lang_pref: Lang,
+    lang_path: PathBuf,
+    whats_new_state: crate::whats_new::WhatsNewState,
+    whats_new_path: PathBuf,
     /// Flow row under the pointer, whose strands are drawn forward.
     flow_hover: Option<FlowHover>,
     /// Star atlas selection: project, layout, window, step, and turn.
@@ -400,6 +406,8 @@ struct DeskView {
     removed_copied_until: Option<u64>,
     /// Focus inside the card modal, so Escape reaches it.
     modal_focus: FocusHandle,
+    /// Trigger focus saved when opening a modal or overlay, restored on close.
+    return_focus: Option<FocusHandle>,
     /// Focus on the window root, so Tab and Escape reach the desk's key
     /// handler while no control has focus yet.
     root_focus: FocusHandle,
@@ -441,13 +449,19 @@ impl DeskView {
         self.send_set(id, set_bool(id, setting, !on));
     }
 
-    /// Ask for another UI language; the broadcast applies it.
-    fn choose_lang(&mut self, lang: Lang) {
-        if !self.ctl.model.editable() {
-            return;
+    /// Apply a UI language immediately and persist locally; also sync to the daemon when connected.
+    fn choose_lang(&mut self, lang: Lang, cx: &mut Context<Self>) {
+        self.lang_pref = lang;
+        self.ctl.ui_lang = resolve_lang(lang, self.ctl.detected);
+        if let Err(e) = theme_pref::save_lang(&self.lang_path, lang) {
+            self.log.once("lang", &format!("save lang failed: {e}"));
         }
-        let id = self.next_id();
-        self.send_set(id, set_lang(id, lang));
+        self.menu_stale = true;
+        if self.ctl.model.editable() {
+            let id = self.next_id();
+            self.send_set(id, set_lang(id, lang));
+        }
+        cx.notify();
     }
 
     /// Apply a quote translation settings action and emit any outgoing commands.
@@ -560,7 +574,11 @@ impl DeskView {
         }
         if prev_tab == Tab::Settings && tab != Tab::Settings {
             self.clear_settings_secrets();
+            self.setup.cancel_remove();
+            self.setup.cancel_purge();
+            self.setup.cancel_disconnect();
         }
+        self.attention.cancel_retire_ask();
         self.clear_detail();
         self.harness_modal = HarnessModal::Closed;
         self.atlas.legend_open = false;
@@ -631,9 +649,14 @@ impl DeskView {
                 self.help_popover_open = next;
                 if !next {
                     self.help_shortcuts_open = false;
+                    if let Some(prev) = self.return_focus.take() {
+                        prev.focus(window);
+                    }
                 } else {
                     self.atlas.legend_open = false;
                     self.legend_closing_click = false;
+                    self.return_focus = window.focused(cx);
+                    self.modal_focus.focus(window);
                 }
             }
         }
@@ -643,7 +666,7 @@ impl DeskView {
     pub(super) fn on_help_action(
         &mut self,
         action: crate::ui::rail::HelpPopoverAction,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         use crate::onboarding_view::OnboardingStep;
@@ -651,6 +674,9 @@ impl DeskView {
         match action {
             HelpPopoverAction::OpenSetupCheck => {
                 self.open_onboarding_reopen(OnboardingStep::Verify, cx);
+            }
+            HelpPopoverAction::OpenTour => {
+                self.open_onboarding_reopen(OnboardingStep::Tour, cx);
             }
             HelpPopoverAction::OpenWhatsNew => {
                 self.open_onboarding_reopen(OnboardingStep::WhatsNew, cx);
@@ -663,6 +689,9 @@ impl DeskView {
                 if self.help_popover_open {
                     self.help_popover_open = false;
                     self.help_shortcuts_open = false;
+                    if let Some(prev) = self.return_focus.take() {
+                        prev.focus(window);
+                    }
                     cx.notify();
                 }
             }

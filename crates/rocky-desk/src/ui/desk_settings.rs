@@ -177,6 +177,8 @@ fn pack_row<T: 'static>(
             Tone::Ok,
         ));
     }
+    let remove_asked = pack.installed && model.pack_remove_asked() == Some(pack.id.as_str());
+    let installed = pack.installed;
     trailing = trailing.child(
         kit::button(
             theme,
@@ -185,26 +187,95 @@ fn pack_row<T: 'static>(
             weight,
             editable && !busy,
             cx.listener(move |this, _, _, cx| {
-                on_action(
-                    this,
-                    DeskConfigUiAction::PackAct {
-                        pack_id: pack_id.clone(),
-                        action,
-                    },
-                    cx,
-                );
+                if installed {
+                    on_action(
+                        this,
+                        DeskConfigUiAction::AskRemovePack {
+                            pack_id: pack_id.clone(),
+                        },
+                        cx,
+                    );
+                } else {
+                    on_action(
+                        this,
+                        DeskConfigUiAction::PackAct {
+                            pack_id: pack_id.clone(),
+                            action,
+                        },
+                        cx,
+                    );
+                }
             }),
         )
         .tab_index(0),
     );
 
-    kit::row(
+    let base = kit::row(
         theme,
         pack.name.clone(),
         Some(note),
         Some(trailing.into_any_element()),
-    )
-    .into_any_element()
+    );
+    if remove_asked {
+        let confirm_pack_id = pack.id.clone();
+        div()
+            .flex()
+            .flex_col()
+            .child(base)
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(8.0))
+                    .px(px(14.0))
+                    .pb(px(8.0))
+                    .child(kit::note_line(
+                        theme,
+                        knowledge_text(
+                            lang,
+                            &KnowledgeMsg::PacksRemoveAsk {
+                                name: pack.name.clone(),
+                            },
+                        ),
+                    ))
+                    .child(
+                        kit::button(
+                            theme,
+                            SharedString::from(format!("pack-remove-yes:{}", pack.id)),
+                            knowledge_text(lang, &KnowledgeMsg::PacksRemoveConfirm),
+                            Weight::Danger,
+                            editable && !busy,
+                            cx.listener(move |this, _, _, cx| {
+                                on_action(
+                                    this,
+                                    DeskConfigUiAction::ConfirmRemovePack {
+                                        pack_id: confirm_pack_id.clone(),
+                                    },
+                                    cx,
+                                )
+                            }),
+                        )
+                        .tab_index(0),
+                    )
+                    .child(
+                        kit::button(
+                            theme,
+                            SharedString::from(format!("pack-remove-no:{}", pack.id)),
+                            knowledge_text(lang, &KnowledgeMsg::Cancel),
+                            Weight::Quiet,
+                            true,
+                            cx.listener(move |this, _, _, cx| {
+                                on_action(this, DeskConfigUiAction::CancelRemovePack, cx)
+                            }),
+                        )
+                        .tab_index(0),
+                    ),
+            )
+            .into_any_element()
+    } else {
+        base.into_any_element()
+    }
 }
 
 /// Renders AI & Decision Engine + Watch & Check sections from `PublicDeskConfig`.
@@ -326,7 +397,7 @@ pub(crate) fn ai_and_watch_sections<T: 'static>(
         kit::row(
             theme,
             knowledge_text(lang, &KnowledgeMsg::AiOllamaExposure),
-            None,
+            Some(knowledge_text(lang, &KnowledgeMsg::AiExposureNote)),
             Some(kit::segments(theme, exposure_opts).into_any_element()),
         )
         .into_any_element(),
@@ -337,6 +408,16 @@ pub(crate) fn ai_and_watch_sections<T: 'static>(
         theme,
         knowledge_text(lang, &KnowledgeMsg::ByokHeading),
     ));
+    ai_rows.push(
+        div()
+            .px(px(14.0))
+            .py(px(2.0))
+            .child(kit::note_line(
+                theme,
+                knowledge_text(lang, &KnowledgeMsg::ByokNote),
+            ))
+            .into_any_element(),
+    );
 
     let byok_opts: Vec<AnyElement> = [
         ("", KnowledgeMsg::ByokProviderNone),
@@ -425,6 +506,16 @@ pub(crate) fn ai_and_watch_sections<T: 'static>(
         theme,
         knowledge_text(lang, &KnowledgeMsg::DecisionHeading),
     ));
+    ai_rows.push(
+        div()
+            .px(px(14.0))
+            .py(px(2.0))
+            .child(kit::note_line(
+                theme,
+                knowledge_text(lang, &KnowledgeMsg::DecisionNote),
+            ))
+            .into_any_element(),
+    );
 
     let engine_opts: Vec<AnyElement> = [
         ("heuristic", KnowledgeMsg::DecisionHeuristic),
@@ -713,12 +804,14 @@ fn secret_field_row<T: 'static>(
         )
     };
 
+    let who = label.clone();
     let label_with_badge = div()
         .flex()
         .items_center()
         .gap(px(6.0))
         .child(label)
         .child(kit::chip(theme, badge_text, badge_tone));
+    let clear_asked = model.clear_secret_asked() == Some(slot);
 
     let input: Stateful<Div> = div()
         .id(SharedString::from(id))
@@ -765,7 +858,7 @@ fn secret_field_row<T: 'static>(
         .tab_index(0),
     );
 
-    if has_saved {
+    if has_saved && !clear_asked {
         trailing = trailing.child(
             kit::button(
                 theme,
@@ -774,18 +867,59 @@ fn secret_field_row<T: 'static>(
                 Weight::Quiet,
                 enabled,
                 cx.listener(move |this, _, _, cx| {
-                    on_action(this, DeskConfigUiAction::ClearSecret(slot), cx);
+                    on_action(this, DeskConfigUiAction::AskClearSecret(slot), cx);
                 }),
             )
             .tab_index(0),
         );
     }
+    if clear_asked {
+        trailing = trailing
+            .child(
+                kit::button(
+                    theme,
+                    SharedString::from(format!("{id}:clear-yes")),
+                    knowledge_text(lang, &KnowledgeMsg::SecretClearConfirm),
+                    Weight::Danger,
+                    enabled,
+                    cx.listener(move |this, _, _, cx| {
+                        on_action(this, DeskConfigUiAction::ConfirmClearSecret(slot), cx);
+                    }),
+                )
+                .tab_index(0),
+            )
+            .child(
+                kit::button(
+                    theme,
+                    SharedString::from(format!("{id}:clear-no")),
+                    knowledge_text(lang, &KnowledgeMsg::Cancel),
+                    Weight::Quiet,
+                    true,
+                    cx.listener(move |this, _, _, cx| {
+                        on_action(this, DeskConfigUiAction::CancelClearSecret, cx);
+                    }),
+                )
+                .tab_index(0),
+            );
+    }
 
-    kit::row(
+    let base = kit::row(
         theme,
         label_with_badge,
         None,
         Some(trailing.into_any_element()),
-    )
-    .into_any_element()
+    );
+    if clear_asked {
+        div()
+            .flex()
+            .flex_col()
+            .child(base)
+            .child(div().px(px(14.0)).pb(px(8.0)).child(kit::note_line(
+                theme,
+                knowledge_text(lang, &KnowledgeMsg::SecretClearAsk { who }),
+            )))
+            .into_any_element()
+    } else {
+        base.into_any_element()
+    }
 }

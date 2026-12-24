@@ -4,6 +4,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use gpui::WindowAppearance;
+use rocky_proto::settings::Lang;
 
 use crate::ui::theme::ThemeMode;
 
@@ -66,6 +67,37 @@ pub fn save(path: &Path, pref: ThemePreference) -> io::Result<()> {
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
     let written = std::fs::File::create(&tmp)?.write_all(pref.as_str().as_bytes());
+    written
+        .and_then(|()| std::fs::rename(&tmp, path))
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })
+}
+
+pub fn load_lang(path: &Path) -> Lang {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Lang::Auto;
+    };
+    match text.trim().to_ascii_lowercase().as_str() {
+        "en" => Lang::En,
+        "id" => Lang::Id,
+        _ => Lang::Auto,
+    }
+}
+
+pub fn save_lang(path: &Path, lang: Lang) -> io::Result<()> {
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)?;
+    }
+    let word = match lang {
+        Lang::Auto => "auto",
+        Lang::En => "en",
+        Lang::Id => "id",
+    };
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    let written = std::fs::File::create(&tmp)?.write_all(word.as_bytes());
     written
         .and_then(|()| std::fs::rename(&tmp, path))
         .inspect_err(|_| {
@@ -190,5 +222,16 @@ mod tests {
         assert!(save(&destination, ThemePreference::Dark).is_err());
         assert!(destination.is_dir());
         assert!(!dir.path().join("theme.tmp").try_exists().unwrap());
+    }
+
+    #[test]
+    fn lang_preference_saves_and_loads_locally() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("desk").join("lang");
+        assert_eq!(load_lang(&path), Lang::Auto);
+        for lang in [Lang::En, Lang::Id, Lang::Auto] {
+            save_lang(&path, lang).unwrap();
+            assert_eq!(load_lang(&path), lang);
+        }
     }
 }

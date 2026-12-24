@@ -24,6 +24,7 @@ use crate::ui::url_label::{
     InlineTextStyle, format_local_notice_path, inline_url_or_path_text,
     inline_url_or_path_text_with_known, url_chip,
 };
+use crate::view::Conn;
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) enum HarnessModal {
@@ -57,6 +58,7 @@ pub(crate) fn harness_modal_leading<T: 'static>(
 
 pub(crate) struct HarnessPanel<'a> {
     pub lang: UiLang,
+    pub conn: Conn,
     pub detail: Option<&'a HarnessRow>,
     pub model: &'a SetupSettings,
     pub requests: &'a Requests,
@@ -91,6 +93,51 @@ pub(crate) fn harness_modal<T: 'static>(
                     navigate(this, HarnessModal::Detail(id.clone()), window, cx);
                 })),
         );
+    }
+    if data.conn.is_inactive() && data.rows.is_empty() {
+        body = body.child(
+            div()
+                .id("harness-disconnected")
+                .flex()
+                .flex_col()
+                .items_start()
+                .gap(px(8.0))
+                .p(px(14.0))
+                .rounded(px(8.0))
+                .bg(rgb(theme.bg_surface))
+                .border_hairline()
+                .border_color(theme.border_subtle)
+                .child(
+                    div()
+                        .text_size(px(13.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(theme.text_primary))
+                        .child(workspace_text(
+                            lang,
+                            "Can't check your agents yet.",
+                            "Daftar agen belum bisa diperiksa.",
+                        )),
+                )
+                .child(kit::note_line(
+                    theme,
+                    workspace_text(
+                        lang,
+                        "The local service isn't connected. Reconnect to inspect or change agent integrations.",
+                        "Layanan lokal belum terhubung. Hubungkan ulang untuk memeriksa atau mengubah integrasi agen.",
+                    )
+                    .into(),
+                ))
+                .child(div().pt(px(2.0)).child(weighted_button(
+                    theme,
+                    "harness-disconnected-reconnect".into(),
+                    workspace_text(lang, "Reconnect", "Hubungkan ulang").into(),
+                    (kit::Weight::Primary, true),
+                    SettingsAction::Reconnect,
+                    cx,
+                    action,
+                ))),
+        );
+        return body;
     }
     if !data.notices.is_empty() {
         body = body.child(crate::ui::notices::setup_diagnostics(
@@ -213,6 +260,9 @@ fn harness_detail<T: 'static>(
         }
     };
     let toggle = set(!row.on);
+    let disconnect_asked = data.model.disconnect_asked() == Some(id.as_str());
+    let was_on = row.on;
+    let ask_disconnect = SettingsAction::HarnessDisconnectAsk(id.clone());
     let mut detail = div()
         .flex()
         .flex_col()
@@ -231,7 +281,13 @@ fn harness_detail<T: 'static>(
                 None,
                 row.on,
                 editable,
-                cx.listener(move |this, _, _, cx| on_action(this, toggle.clone(), cx)),
+                cx.listener(move |this, _, _, cx| {
+                    if was_on {
+                        on_action(this, ask_disconnect.clone(), cx);
+                    } else {
+                        on_action(this, toggle.clone(), cx);
+                    }
+                }),
             )
             .when(editable, |toggle| toggle.tab_index(0)),
         );
@@ -269,14 +325,6 @@ fn harness_detail<T: 'static>(
                 line,
             ));
         }
-    }
-    if let Some(version) = row.version_notice(lang) {
-        detail = detail.child(kit::row(
-            theme,
-            workspace_text(lang, "Detected version", "Versi terdeteksi"),
-            Some(version.into()),
-            None,
-        ));
     }
     if !shell {
         detail = detail.child(kit::note_line(
@@ -326,12 +374,51 @@ fn harness_detail<T: 'static>(
             format!("manage-harness-remove:{id}"),
             workspace_text(lang, "Remove", "Hapus").into(),
             (kit::Weight::QuietDanger, editable),
-            set(false),
+            SettingsAction::HarnessDisconnectAsk(id.clone()),
             cx,
             on_action,
         ));
     }
     detail = detail.child(buttons);
+    if disconnect_asked {
+        let name = if shell {
+            tr(lang, &Msg::Setup(SetupMsg::SettingsShell))
+        } else {
+            harness_name(&id)
+        };
+        detail = detail.child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(8.0))
+                .child(kit::note_line(
+                    theme,
+                    tr(
+                        lang,
+                        &Msg::Setup(SetupMsg::HarnessDisconnectAsk { harness: name }),
+                    ),
+                ))
+                .child(weighted_button(
+                    theme,
+                    format!("manage-harness-disconnect-no:{id}"),
+                    tr(lang, &Msg::Setup(SetupMsg::DeleteCancel)),
+                    (kit::Weight::Normal, true),
+                    SettingsAction::HarnessDisconnectCancel,
+                    cx,
+                    on_action,
+                ))
+                .child(weighted_button(
+                    theme,
+                    format!("manage-harness-disconnect-yes:{id}"),
+                    tr(lang, &Msg::Setup(SetupMsg::HarnessDisconnectConfirm)),
+                    (kit::Weight::DangerConfirm, editable),
+                    SettingsAction::HarnessDisconnectConfirm(id.clone()),
+                    cx,
+                    on_action,
+                )),
+        );
+    }
     let notes = data.model.harness_notes(&row.harness);
     let fallback_foreign = row
         .foreign_path

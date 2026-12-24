@@ -9,11 +9,12 @@ use gpui::{
     Stateful, Window, div, img, px, relative, rgb, svg,
 };
 
-use crate::i18n::{CardMsg, Msg, SetupMsg, UiLang, card_text, tr};
+use crate::i18n::{CardMsg, Msg, SetupMsg, UiLang, card_text, tr, workspace_text};
 use crate::onboarding_view::{
-    CheckRetryAction, CheckRow, CheckStatus, LegacyHookRow, OnboardingMode, OnboardingModel,
-    OnboardingStep, PlanFailure, PlanRow, Stage, TourTab, checklist_has_partial_issue,
-    consent_notes, legacy_hook_label, plan_failure_msg_for_conn, whats_new_entries,
+    CheckRetryAction, CheckRow, CheckStatus, GuidedTourState, LegacyHookRow, OnboardingMode,
+    OnboardingModel, OnboardingStep, PlanFailure, PlanRow, Stage, TourApprovalState, TourTab,
+    checklist_has_partial_issue, consent_notes, legacy_hook_label, plan_failure_msg_for_conn,
+    target_kind_label,
 };
 use crate::setup_settings::{Tone, harness_name, home_short};
 use crate::ui::harness::{HarnessKind, harness_icon_with_theme};
@@ -25,6 +26,7 @@ use crate::ui::theme::{HairlineExt, ThemeMode, ThemePalette};
 use crate::ui::title_bar::{mark, theme_toggle};
 use crate::ui::tooltip::{TooltipSpec, live_tooltip_spec, mono_font};
 use crate::view::Conn;
+use crate::whats_new::{ParsedChangelog, ReleaseCategory, ReleaseSection};
 
 /// Window width below which the onboarding screen hides the right-hand preview panel.
 pub const ONBOARDING_SPLIT_BELOW: f32 = 820.0;
@@ -97,6 +99,14 @@ pub enum OnboardingAction {
     RetryCheck(CheckRetryAction),
     GoStep(OnboardingStep),
     SelectTourTab(TourTab),
+    TourNext,
+    TourBack,
+    TourToggleSample,
+    TourToggleHistory,
+    TourTryApproval,
+    TourConfirmSampleApproval,
+    TourCancelSampleApproval,
+    ToggleWhatsNewEarlier,
     CompleteToWorkspace,
     CloseReopen,
 }
@@ -538,7 +548,11 @@ fn plan_row(
             .text_size(px(13.5))
             .font_weight(FontWeight::MEDIUM)
             .text_color(rgb(theme.text_primary))
-            .child(format!("{} \u{00b7} {}", kind.display_name(), row.kind)),
+            .child(format!(
+                "{} \u{00b7} {}",
+                kind.display_name(),
+                target_kind_label(lang, &row.kind)
+            )),
     );
     if row.installed {
         head = head.child(
@@ -1026,6 +1040,22 @@ fn preview_card_shell(theme: &ThemePalette, icon_path: &'static str, tag: String
         )
 }
 
+fn preview_turns_chip(lang: UiLang) -> String {
+    workspace_text(lang, "4 turns", "4 putaran").into()
+}
+
+fn preview_result_chip(lang: UiLang) -> String {
+    workspace_text(lang, "Result / ?", "Hasil / ?").into()
+}
+
+fn preview_tier_chip(lang: UiLang) -> String {
+    workspace_text(lang, "Test anchored", "Terikat tes").into()
+}
+
+fn preview_local_chip(lang: UiLang) -> String {
+    workspace_text(lang, "Local only", "Hanya lokal").into()
+}
+
 /// Structured, quiet visual preview for each Tour tab (minimal/no emoji, hairline borders).
 pub(crate) fn tour_preview_card(theme: &ThemePalette, lang: UiLang, tab: TourTab) -> Div {
     let title = text(lang, tab.title());
@@ -1048,7 +1078,11 @@ pub(crate) fn tour_preview_card(theme: &ThemePalette, lang: UiLang, tab: TourTab
                             .font_family(mono_font())
                             .text_size(px(11.5))
                             .text_color(rgb(theme.text_secondary))
-                            .child("rocky \u{00b7} 30m"),
+                            .child(workspace_text(
+                                lang,
+                                "rocky \u{00b7} 30m",
+                                "rocky \u{00b7} 30mnt",
+                            )),
                     )
                     .child(
                         div()
@@ -1096,7 +1130,7 @@ pub(crate) fn tour_preview_card(theme: &ThemePalette, lang: UiLang, tab: TourTab
                                     &crate::i18n::AtlasMsg::Constellation,
                                 ),
                             ))
-                            .child(kit::chip(theme, "4 turns".into(), Tone::Neutral)),
+                            .child(kit::chip(theme, preview_turns_chip(lang), Tone::Neutral)),
                     ),
             ),
         TourTab::LiveSyntaxNotes => preview_card_shell(theme, "icons/book.svg", title)
@@ -1126,7 +1160,7 @@ pub(crate) fn tour_preview_card(theme: &ThemePalette, lang: UiLang, tab: TourTab
                             .flex()
                             .items_center()
                             .gap(px(6.0))
-                            .child(kit::chip(theme, "Result / ?".into(), Tone::Neutral))
+                            .child(kit::chip(theme, preview_result_chip(lang), Tone::Neutral))
                             .child(kit::note_line(theme, "src/guard.rs:42".into())),
                     )
                     .child(kit::note_line(
@@ -1161,9 +1195,9 @@ pub(crate) fn tour_preview_card(theme: &ThemePalette, lang: UiLang, tab: TourTab
                                     .text_size(px(12.0))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(rgb(theme.text_primary))
-                                    .child("propose_rule"),
+                                    .child(workspace_text(lang, "Rule proposal", "Usulan aturan")),
                             )
-                            .child(kit::chip(theme, "test-anchored".into(), Tone::Ok)),
+                            .child(kit::chip(theme, preview_tier_chip(lang), Tone::Ok)),
                     )
                     .child(kit::note_line(
                         theme,
@@ -1186,7 +1220,7 @@ pub(crate) fn tour_preview_card(theme: &ThemePalette, lang: UiLang, tab: TourTab
                             .into(),
                         Tone::Warn,
                     ))
-                    .child(kit::chip(theme, "Local only".into(), Tone::Neutral)),
+                    .child(kit::chip(theme, preview_local_chip(lang), Tone::Neutral)),
             ),
     }
 }
@@ -1198,8 +1232,8 @@ fn preview_panel(
     corner_control: Option<AnyElement>,
 ) -> Div {
     let card = match model.step {
-        OnboardingStep::Tour => tour_preview_card(theme, lang, model.tour_tab),
-        OnboardingStep::WhatsNew => tour_preview_card(theme, lang, TourTab::AttentionRules),
+        OnboardingStep::Tour => guided_tour_preview_card(theme, model, lang),
+        OnboardingStep::WhatsNew => whats_new_earlier_card(theme, lang),
         OnboardingStep::Setup | OnboardingStep::Verify => {
             example_card(theme, &example_evidence(lang))
         }
@@ -1207,8 +1241,8 @@ fn preview_panel(
     let card = motion::evidence_fade(
         card,
         SharedString::from(format!(
-            "onboarding-preview:{:?}:{:?}",
-            model.step, model.tour_tab
+            "onboarding-preview:{:?}:{}",
+            model.step, model.tour.step
         )),
     );
     let mut panel = div()
@@ -1314,13 +1348,26 @@ fn plan_failure_banner<T: 'static>(
     cx: &mut Context<T>,
     on_action: OnOnboardingAction<T>,
 ) -> Option<Div> {
+    // Local-only tabs (What's New and Guided Tour) never wait on the daemon or show daemon errors.
+    if matches!(model.step, OnboardingStep::WhatsNew | OnboardingStep::Tour) {
+        return None;
+    }
     let failure = model.plan_failure?;
-    let mut row = div().flex().flex_wrap().items_center().gap_2().child(
-        div()
-            .text_size(px(13.5))
-            .text_color(rgb(theme.status_failed.fg))
-            .child(text(lang, plan_failure_msg_for_conn(failure, conn))),
-    );
+    let mut row = div()
+        .flex()
+        .flex_wrap()
+        .w_full()
+        .min_w_0()
+        .items_center()
+        .gap_2()
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .text_size(px(13.5))
+                .text_color(rgb(theme.status_failed.fg))
+                .child(text(lang, plan_failure_msg_for_conn(failure, conn))),
+        );
     let banner_retry = if failure == PlanFailure::TimedOut {
         Some(("onboarding-retry-plan", OnboardingAction::RetryPlan))
     } else if failure == PlanFailure::NotConnected
@@ -1439,82 +1486,776 @@ fn render_tour_body<T: 'static>(
     cx: &mut Context<T>,
     on_action: OnOnboardingAction<T>,
 ) -> Div {
-    let mut tab_rows: Vec<AnyElement> = Vec::with_capacity(4);
-    for tab in TourTab::ALL {
-        let selected = model.tour_tab == tab;
-        let click = make_click(OnboardingAction::SelectTourTab(tab), cx, on_action);
-        let row = div()
-            .id(SharedString::from(tab.id()))
-            .tab_index(0)
-            .flex()
-            .flex_col()
-            .gap(px(3.0))
-            .px(px(12.0))
-            .py(px(10.0))
-            .cursor_pointer()
-            .when(selected, |el| el.bg(rgb(theme.bg_selected)))
-            .hover(|s| s.bg(rgb(theme.bg_surface_hover)))
-            .focus(|s| theme.focus_style(s))
-            .on_click(invoke_shared(&click))
-            .child(
-                div()
-                    .text_size(px(13.5))
-                    .font_weight(if selected {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::MEDIUM
-                    })
-                    .text_color(rgb(theme.text_primary))
-                    .child(text(lang, tab.title())),
-            )
-            .child(kit::note_line(theme, text(lang, tab.description())));
-        tab_rows.push(track_control(
-            tab.id(),
-            true,
-            true,
-            row,
-            click,
-            nav,
-            window,
-            cx,
-        ));
+    let tour = &model.tour;
+    let step_num = tour.step + 1;
+    let total = GuidedTourState::TOTAL_STEPS;
+    let step_label = match lang {
+        UiLang::En => format!("Step {step_num} of {total}"),
+        UiLang::Id => format!("Langkah {step_num} dari {total}"),
+    };
+    let sample_badge = workspace_text(lang, "Sample project", "Proyek contoh");
+
+    let mut dots = div().flex().items_center().gap(px(4.0));
+    for i in 0..total {
+        let active = i == tour.step;
+        let done = i < tour.step;
+        let fill = if active {
+            theme.brand
+        } else if done {
+            theme.status_done.dot
+        } else {
+            theme.border_strong
+        };
+        dots = dots.child(
+            div()
+                .w(px(if active { 22.0 } else { 10.0 }))
+                .h(px(4.0))
+                .rounded_full()
+                .bg(rgb(fill)),
+        );
     }
+
+    let progress_header = div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .w_full()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(theme.text_primary))
+                        .child(step_label),
+                )
+                .child(dots),
+        )
+        .child(kit::chip(theme, sample_badge.to_string(), Tone::Neutral));
+
+    let (title, intro, task_el): (&str, &str, AnyElement) = match tour.step {
+        0 => {
+            let toggle_click = make_click(OnboardingAction::TourToggleSample, cx, on_action);
+            let btn_label = if tour.step1_fix_revealed {
+                workspace_text(lang, "Hide sample fix", "Sembunyikan perbaikan contoh")
+            } else {
+                workspace_text(lang, "Show the fix", "Lihat perbaikan")
+            };
+            let btn = kit::button(
+                theme,
+                SharedString::from("tour-step1-action"),
+                btn_label.to_string(),
+                kit::Weight::Normal,
+                true,
+                invoke_shared(&toggle_click),
+            );
+            let mut box_el = div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .w_full()
+                .min_w_0()
+                .child(div().flex().child(track_control(
+                    "tour-step1-action",
+                    true,
+                    false,
+                    btn,
+                    toggle_click,
+                    nav,
+                    window,
+                    cx,
+                )));
+            if tour.step1_fix_revealed {
+                box_el = box_el.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .p(px(10.0))
+                        .rounded(px(6.0))
+                        .bg(rgb(theme.bg_canvas))
+                        .border_hairline()
+                        .border_color(theme.border_subtle)
+                        .child(kit::note_line(
+                            theme,
+                            workspace_text(
+                                lang,
+                                "Recorded: filename_truncation_test failed (dropped final character without extension).",
+                                "Terekam: filename_truncation_test gagal (karakter terakhir terpotong saat tanpa ekstensi).",
+                            )
+                            .to_string(),
+                        ))
+                        .child(kit::note_line(
+                            theme,
+                            workspace_text(
+                                lang,
+                                "Agent's explanation: keep the full file name when there is no extension, then rerun tests (passed).",
+                                "Penjelasan agen: pertahankan nama berkas lengkap bila tidak ada ekstensi, lalu jalankan ulang tes (lulus).",
+                            )
+                            .to_string(),
+                        )),
+                );
+            }
+            (
+                workspace_text(
+                    lang,
+                    "Find a previous fix.",
+                    "Temukan perbaikan sebelumnya.",
+                ),
+                workspace_text(
+                    lang,
+                    "Rocky keeps failures, fixes, and explanations on this device. It can flag when a change may conflict with a rule.",
+                    "Rocky menyimpan kegagalan, perbaikan, dan alasan perubahan di perangkat ini. Rocky bisa menandai perubahan yang mungkin melanggar aturan.",
+                ),
+                box_el.into_any_element(),
+            )
+        }
+        1 => {
+            let toggle_click = make_click(OnboardingAction::TourToggleSample, cx, on_action);
+            let btn = kit::button(
+                theme,
+                SharedString::from("tour-step2-action"),
+                workspace_text(lang, "Inspect hook flow", "Lihat cara kerja hook").to_string(),
+                kit::Weight::Normal,
+                true,
+                invoke_shared(&toggle_click),
+            );
+            let mut box_el = div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .w_full()
+                .min_w_0()
+                .child(div().flex().child(track_control(
+                    "tour-step2-action",
+                    true,
+                    false,
+                    btn,
+                    toggle_click,
+                    nav,
+                    window,
+                    cx,
+                )));
+            if tour.step2_hook_preview {
+                box_el = box_el.child(
+                    div()
+                        .p(px(10.0))
+                        .rounded(px(6.0))
+                        .bg(rgb(theme.bg_canvas))
+                        .border_hairline()
+                        .border_color(theme.border_subtle)
+                        .child(kit::note_line(
+                            theme,
+                            workspace_text(
+                                lang,
+                                "No connection was created. Hooks notify Rocky locally when an agent edits files or runs tests; real connections always ask your approval in Connections.",
+                                "Belum ada koneksi baru yang dibuat. Hook memberi tahu Rocky secara lokal saat agen mengubah berkas atau menjalankan tes; koneksi nyata selalu meminta persetujuanmu di Koneksi.",
+                            )
+                            .to_string(),
+                        )),
+                );
+            }
+            (
+                workspace_text(lang, "Choose a coding agent.", "Pilih agen pemrograman."),
+                workspace_text(
+                    lang,
+                    "Check which events Rocky can receive before changing your setup. You can finish this tour without connecting any agent.",
+                    "Periksa aktivitas yang bisa diterima Rocky sebelum mengubah pengaturan. Kamu bisa menyelesaikan tur ini tanpa menghubungkan agen.",
+                ),
+                box_el.into_any_element(),
+            )
+        }
+        2 => {
+            let changes_click = make_click(OnboardingAction::TourToggleSample, cx, on_action);
+            let hist_click = make_click(OnboardingAction::TourToggleHistory, cx, on_action);
+            let changes_btn = kit::button(
+                theme,
+                SharedString::from("tour-step3-changes"),
+                workspace_text(lang, "Show changes", "Lihat perubahan").to_string(),
+                kit::Weight::Normal,
+                true,
+                invoke_shared(&changes_click),
+            );
+            let hist_btn = kit::button(
+                theme,
+                SharedString::from("tour-step3-history"),
+                workspace_text(lang, "Show history", "Lihat riwayat").to_string(),
+                kit::Weight::Quiet,
+                true,
+                invoke_shared(&hist_click),
+            );
+            let mut box_el = div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .w_full()
+                .min_w_0()
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(6.0))
+                        .child(track_control(
+                            "tour-step3-changes",
+                            true,
+                            false,
+                            changes_btn,
+                            changes_click,
+                            nav,
+                            window,
+                            cx,
+                        ))
+                        .child(track_control(
+                            "tour-step3-history",
+                            true,
+                            false,
+                            hist_btn,
+                            hist_click,
+                            nav,
+                            window,
+                            cx,
+                        )),
+                );
+            if tour.step3_changes_shown {
+                box_el =
+                    box_el.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .p(px(10.0))
+                            .rounded(px(6.0))
+                            .bg(rgb(theme.bg_canvas))
+                            .border_hairline()
+                            .border_color(theme.border_subtle)
+                            .font_family(mono_font())
+                            .text_size(px(11.5))
+                            .child(
+                                div()
+                                    .text_color(rgb(theme.diff_del_fg))
+                                    .child("- let stem = name[..name.len() - 1];"),
+                            )
+                            .child(div().text_color(rgb(theme.diff_add_fg)).child(
+                                "+ let stem = name.rsplit_once('.').map_or(name, |(s, _)| s);",
+                            )),
+                    );
+            }
+            if tour.step3_history_shown {
+                box_el = box_el.child(kit::note_line(
+                    theme,
+                    workspace_text(
+                        lang,
+                        "2 attempts recorded: 1 failed test run -> 1 edit -> passing test. Rocky records order, not cause.",
+                        "2 percobaan terekam: 1 tes gagal -> 1 edit -> tes lulus. Rocky mencatat urutan, bukan sebab.",
+                    )
+                    .to_string(),
+                ));
+            }
+            (
+                workspace_text(lang, "Read a change card.", "Baca kartu perubahan."),
+                workspace_text(
+                    lang,
+                    "Compare what changed with the agent's explanation and the test result in one place.",
+                    "Bandingkan perubahan kode dengan penjelasan agen dan hasil tes di satu tempat.",
+                ),
+                box_el.into_any_element(),
+            )
+        }
+        3 => {
+            let mut box_el = div().flex().flex_col().gap(px(8.0)).w_full().min_w_0();
+            match tour.step4_approval {
+                TourApprovalState::Idle => {
+                    let try_click = make_click(OnboardingAction::TourTryApproval, cx, on_action);
+                    let try_btn = kit::button(
+                        theme,
+                        SharedString::from("tour-step4-try"),
+                        workspace_text(lang, "Try approval", "Coba setujui").to_string(),
+                        kit::Weight::Normal,
+                        true,
+                        invoke_shared(&try_click),
+                    );
+                    box_el = box_el.child(div().flex().child(track_control(
+                        "tour-step4-try",
+                        true,
+                        false,
+                        try_btn,
+                        try_click,
+                        nav,
+                        window,
+                        cx,
+                    )));
+                }
+                TourApprovalState::Confirming => {
+                    let cancel_click =
+                        make_click(OnboardingAction::TourCancelSampleApproval, cx, on_action);
+                    let confirm_click =
+                        make_click(OnboardingAction::TourConfirmSampleApproval, cx, on_action);
+                    let cancel_btn = kit::button(
+                        theme,
+                        SharedString::from("tour-step4-cancel"),
+                        workspace_text(lang, "Cancel", "Batal").to_string(),
+                        kit::Weight::Normal,
+                        true,
+                        invoke_shared(&cancel_click),
+                    );
+                    let confirm_btn = kit::button(
+                        theme,
+                        SharedString::from("tour-step4-confirm"),
+                        workspace_text(lang, "Approve sample rule", "Setujui aturan contoh")
+                            .to_string(),
+                        kit::Weight::Primary,
+                        true,
+                        invoke_shared(&confirm_click),
+                    );
+                    box_el = box_el
+                        .child(kit::note_line(
+                            theme,
+                            workspace_text(
+                                lang,
+                                "Simulation only: approving adds this rule to Sample project -> Knowledge -> Rules. Your real repos are never touched.",
+                                "Simulasi saja: menyetujui akan menambahkan aturan ini ke Proyek contoh -> Pengetahuan -> Aturan. Repo aslimu tidak disentuh.",
+                            )
+                            .to_string(),
+                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap(px(6.0))
+                                .child(track_control(
+                                    "tour-step4-cancel",
+                                    true,
+                                    false,
+                                    cancel_btn,
+                                    cancel_click,
+                                    nav,
+                                    window,
+                                    cx,
+                                ))
+                                .child(track_control(
+                                    "tour-step4-confirm",
+                                    true,
+                                    false,
+                                    confirm_btn,
+                                    confirm_click,
+                                    nav,
+                                    window,
+                                    cx,
+                                )),
+                        );
+                }
+                TourApprovalState::ApprovedSample => {
+                    box_el = box_el.child(
+                        div()
+                            .p(px(10.0))
+                            .rounded(px(6.0))
+                            .bg(rgb(theme.status_done.bg))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .text_color(rgb(theme.status_done.fg))
+                                    .child(workspace_text(
+                                        lang,
+                                        "Sample rule approved in simulation. Real rules appear under Knowledge -> Rules.",
+                                        "Aturan contoh disetujui dalam simulasi. Aturan nyata tampil di Pengetahuan -> Aturan.",
+                                    )),
+                            ),
+                    );
+                }
+            }
+            (
+                workspace_text(lang, "Review a proposed rule.", "Tinjau usulan aturan."),
+                workspace_text(
+                    lang,
+                    "Check the supporting test before deciding whether a rule belongs in this project.",
+                    "Periksa tes pendukung sebelum memutuskan apakah aturan ini cocok untuk proyek.",
+                ),
+                box_el.into_any_element(),
+            )
+        }
+        _ => {
+            let toggle_click = make_click(OnboardingAction::TourToggleSample, cx, on_action);
+            let search_btn = kit::button(
+                theme,
+                SharedString::from("tour-step5-search"),
+                workspace_text(lang, "Try sample search (/)", "Coba pencarian contoh (/)")
+                    .to_string(),
+                kit::Weight::Normal,
+                true,
+                invoke_shared(&toggle_click),
+            );
+            let mut box_el = div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .w_full()
+                .min_w_0()
+                .child(div().flex().child(track_control(
+                    "tour-step5-search",
+                    true,
+                    false,
+                    search_btn,
+                    toggle_click,
+                    nav,
+                    window,
+                    cx,
+                )));
+            if tour.step5_search_active {
+                box_el = box_el.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .p(px(10.0))
+                        .rounded(px(6.0))
+                        .bg(rgb(theme.bg_canvas))
+                        .border_hairline()
+                        .border_color(theme.border_subtle)
+                        .child(kit::note_line(
+                            theme,
+                            workspace_text(
+                                lang,
+                                "Match: src/filename.rs · tests/filename_truncation.rs (linked to 1 fix card)",
+                                "Cocok: src/filename.rs · tests/filename_truncation.rs (terkait 1 kartu perbaikan)",
+                            )
+                            .to_string(),
+                        ))
+                        .child(kit::note_line(
+                            theme,
+                            workspace_text(
+                                lang,
+                                "Shortcuts: press / to search, j/k to browse Activity, t to switch theme, Esc to close.",
+                                "Pintasan: tekan / untuk mencari, j/k untuk menelusuri Aktivitas, t untuk ganti tema, Esc untuk menutup.",
+                            )
+                            .to_string(),
+                        )),
+                );
+            }
+            (
+                workspace_text(lang, "Find it again.", "Temukan lagi."),
+                workspace_text(
+                    lang,
+                    "Explore related files in Timeline, use / to search, and choose your theme and language in Settings.",
+                    "Lihat berkas terkait di Linimasa, gunakan / untuk mencari, lalu pilih tema dan bahasa di Pengaturan.",
+                ),
+                box_el.into_any_element(),
+            )
+        }
+    };
+
+    let step_card = div()
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        .w_full()
+        .min_w_0()
+        .p(px(14.0))
+        .rounded(px(8.0))
+        .bg(rgb(theme.bg_surface))
+        .border_hairline()
+        .border_color(theme.border_subtle)
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .text_size(px(16.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(theme.text_primary))
+                .child(title),
+        )
+        .child(kit::note_line(theme, intro.to_string()))
+        .child(task_el);
+
+    let animated_card = motion::step_transition(
+        step_card,
+        SharedString::from(format!("guided-tour-step:{}", tour.step)),
+        tour.direction_forward,
+    );
 
     let mut body = div()
         .flex()
         .flex_col()
         .flex_shrink_0()
+        .w_full()
+        .min_w_0()
         .gap(px(12.0))
-        .child(kit::group(theme, tab_rows));
+        .child(progress_header)
+        .child(animated_card);
     if !split {
-        body = body.child(tour_preview_card(theme, lang, model.tour_tab));
+        body = body.child(guided_tour_preview_card(theme, model, lang));
     }
     body
 }
 
-fn render_whats_new_body(theme: &ThemePalette, model: &OnboardingModel, lang: UiLang) -> Div {
-    let entries = whats_new_entries(model.upgrade_from_version, model.mode);
-    let rows: Vec<AnyElement> = entries
-        .into_iter()
-        .map(|entry| {
+fn guided_tour_preview_card(theme: &ThemePalette, model: &OnboardingModel, lang: UiLang) -> Div {
+    let mapped_tab = match model.tour.step {
+        0 | 2 => TourTab::ActivityCards,
+        1 => TourTab::LiveSyntaxNotes,
+        3 => TourTab::AttentionRules,
+        _ => TourTab::TimelineAtlas,
+    };
+    tour_preview_card(theme, lang, mapped_tab)
+}
+
+fn render_release_section(theme: &ThemePalette, section: &ReleaseSection, lang: UiLang) -> Div {
+    let mut card = div()
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        .w_full()
+        .min_w_0()
+        .p(px(14.0))
+        .rounded(px(8.0))
+        .bg(rgb(theme.bg_surface))
+        .border_hairline()
+        .border_color(theme.border_subtle);
+
+    let mut header = div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .w_full()
+        .min_w_0()
+        .child(
             div()
+                .text_size(px(15.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(theme.text_primary))
+                .child(if section.version.is_none() {
+                    workspace_text(lang, "Unreleased", "Belum dirilis").to_string()
+                } else {
+                    section.title.clone()
+                }),
+        );
+    if let Some(date) = &section.date {
+        header = header.child(
+            div()
+                .text_size(px(12.0))
+                .text_color(rgb(theme.text_secondary))
+                .child(date.clone()),
+        );
+    }
+    card = card.child(header);
+
+    for cat in ReleaseCategory::ALL {
+        let items = section.items_for(cat);
+        if items.is_empty() {
+            continue;
+        }
+        let mut group = div()
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .w_full()
+            .min_w_0()
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(theme.text_secondary))
+                    .child(cat.label(lang)),
+            );
+        for item in items.into_iter().take(6) {
+            let mut row = div()
                 .flex()
                 .flex_col()
-                .gap(px(3.0))
-                .px(px(12.0))
-                .py(px(10.0))
-                .child(
-                    div()
-                        .text_size(px(13.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(theme.text_primary))
-                        .child(text(lang, entry.title)),
-                )
-                .child(kit::note_line(theme, text(lang, entry.description)))
-                .into_any_element()
+                .gap(px(2.0))
+                .w_full()
+                .min_w_0()
+                .pl(px(8.0));
+            if item.breaking {
+                row = row.child(kit::chip(
+                    theme,
+                    workspace_text(lang, "Action required", "Perlu tindakan").to_string(),
+                    Tone::Warn,
+                ));
+            }
+            row = row.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .text_size(px(12.5))
+                    .text_color(rgb(theme.text_primary))
+                    .child(item.text.clone()),
+            );
+            group = group.child(row);
+        }
+        card = card.child(group);
+    }
+    card
+}
+
+fn whats_new_earlier_card(theme: &ThemePalette, lang: UiLang) -> Div {
+    let installed = env!("CARGO_PKG_VERSION");
+    let parsed = ParsedChangelog::embedded();
+    let visible = parsed.visible_releases(installed);
+    let earlier: Vec<&ReleaseSection> = visible
+        .into_iter()
+        .filter(|r| {
+            parsed
+                .matching_release(installed)
+                .is_none_or(|m| m.title != r.title)
         })
+        .take(4)
         .collect();
-    kit::group(theme, rows).flex_shrink_0()
+
+    let mut card = div()
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        .w_full()
+        .max_w(px(EXAMPLE_CARD_MAX_W))
+        .min_w_0()
+        .p(px(16.0))
+        .rounded(px(10.0))
+        .bg(rgb(theme.bg_elevated))
+        .border_hairline()
+        .border_color(theme.border_subtle)
+        .child(
+            div()
+                .text_size(px(14.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(theme.text_primary))
+                .child(workspace_text(lang, "Earlier releases", "Rilis sebelumnya")),
+        );
+
+    if earlier.is_empty() {
+        card = card.child(kit::note_line(
+            theme,
+            workspace_text(
+                lang,
+                "No earlier versioned releases were included with this build.",
+                "Belum ada riwayat rilis versi sebelumnya pada build ini.",
+            )
+            .to_string(),
+        ));
+    } else {
+        for rel in earlier {
+            let count = rel.items.len();
+            let meta = match (&rel.date, lang) {
+                (Some(d), UiLang::En) => format!("{d} · {count} changes"),
+                (Some(d), UiLang::Id) => format!("{d} · {count} perubahan"),
+                (None, UiLang::En) => format!("{count} changes"),
+                (None, UiLang::Id) => format!("{count} perubahan"),
+            };
+            card = card.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .p(px(10.0))
+                    .rounded(px(6.0))
+                    .bg(rgb(theme.bg_surface))
+                    .border_hairline()
+                    .border_color(theme.border_subtle)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(theme.text_primary))
+                                    .child(rel.title.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(rgb(theme.text_secondary))
+                                    .child(meta),
+                            ),
+                    )
+                    .when_some(rel.items.first(), |el, first| {
+                        el.child(kit::note_line(theme, first.text.clone()))
+                    }),
+            );
+        }
+    }
+    card
+}
+
+fn render_whats_new_body(theme: &ThemePalette, _model: &OnboardingModel, lang: UiLang) -> Div {
+    let installed = env!("CARGO_PKG_VERSION");
+    let parsed = ParsedChangelog::embedded();
+    let mut body = div()
+        .flex()
+        .flex_col()
+        .flex_shrink_0()
+        .w_full()
+        .min_w_0()
+        .gap(px(10.0))
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(8.0))
+                .child(kit::chip(
+                    theme,
+                    format!("Rocky v{installed}"),
+                    Tone::Neutral,
+                ))
+                .child(kit::note_line(
+                    theme,
+                    workspace_text(
+                        lang,
+                        "Loaded locally from bundled release notes.",
+                        "Dimuat lokal dari catatan rilis yang disertakan.",
+                    )
+                    .to_string(),
+                )),
+        );
+
+    if let Some(matched) = parsed.matching_release(installed)
+        && !matched.items.is_empty()
+    {
+        body = body.child(render_release_section(theme, matched, lang));
+    } else if let Some(unreleased) = parsed.unreleased.as_ref()
+        && !unreleased.items.is_empty()
+    {
+        body = body.child(render_release_section(theme, unreleased, lang));
+    } else if let Some(latest) = parsed.releases.first() {
+        body = body
+            .child(kit::note_line(
+                theme,
+                workspace_text(
+                    lang,
+                    "Notes for this version aren't available yet. Showing the latest included release.",
+                    "Catatan untuk versi ini belum tersedia. Menampilkan rilis terbaru yang disertakan.",
+                )
+                .to_string(),
+            ))
+            .child(render_release_section(theme, latest, lang));
+    } else {
+        body = body.child(
+            div()
+                .p(px(14.0))
+                .rounded(px(8.0))
+                .bg(rgb(theme.bg_surface))
+                .border_hairline()
+                .border_color(theme.border_subtle)
+                .child(kit::note_line(
+                    theme,
+                    workspace_text(
+                        lang,
+                        "No release notes were included with this build.",
+                        "Versi ini belum menyertakan catatan rilis.",
+                    )
+                    .to_string(),
+                )),
+        );
+    }
+    body
 }
 
 /// The complete onboarding screen: 52/48 editorial + preview split at >= 820 px,
@@ -2048,50 +2789,111 @@ pub(crate) fn onboarding_screen<T: 'static>(
             }
         }
 
-        // Interactive 1-Screen Tour (Fresh Step 3, Upgrade optional, Reopen tab)
+        // Interactive 5-Step Guided Tour (Fresh, Upgrade optional, Reopen tab)
         (mode, OnboardingStep::Tour) => {
             content = content.child(render_tour_body(
                 theme, model, lang, split, &mut nav, window, cx, on_action,
             ));
-            if mode == OnboardingMode::Reopen {
-                let close_click = make_click(OnboardingAction::CloseReopen, cx, on_action);
-                let close_btn = secondary_button(
-                    theme,
-                    "onboarding-close",
-                    text(lang, SetupMsg::RemovedClose),
-                    true,
-                    invoke_shared(&close_click),
-                );
-                content = content.child(div().flex().child(track_control(
-                    "onboarding-close",
-                    true,
-                    false,
-                    close_btn,
-                    close_click,
-                    &mut nav,
-                    window,
-                    cx,
-                )));
+            let is_first = model.tour.step == 0;
+            let is_last = model.tour.step + 1 >= GuidedTourState::TOTAL_STEPS;
+            let skip_action = if mode == OnboardingMode::Reopen {
+                OnboardingAction::CloseReopen
             } else {
-                let start_click = make_click(OnboardingAction::CompleteToWorkspace, cx, on_action);
-                let start_btn = cta_button(
-                    theme,
-                    "onboarding-start-using",
-                    text(lang, SetupMsg::OnboardingStartUsing),
-                    true,
-                    invoke_shared(&start_click),
-                );
-                content = content.child(div().flex().child(track_control(
-                    "onboarding-start-using",
+                OnboardingAction::CompleteToWorkspace
+            };
+            let skip_click = make_click(skip_action.clone(), cx, on_action);
+            let skip_btn = kit::button(
+                theme,
+                SharedString::from("tour-skip"),
+                workspace_text(lang, "Skip tour", "Lewati tur").to_string(),
+                kit::Weight::Quiet,
+                true,
+                invoke_shared(&skip_click),
+            );
+            let mut footer = div()
+                .flex()
+                .flex_wrap()
+                .flex_shrink_0()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .w_full()
+                .child(track_control(
+                    "tour-skip",
                     true,
                     false,
-                    start_btn,
-                    start_click,
+                    skip_btn,
+                    skip_click,
                     &mut nav,
                     window,
                     cx,
-                )));
+                ));
+
+            let mut nav_btns = div().flex().flex_wrap().items_center().gap(px(8.0));
+            if !is_first {
+                let back_click = make_click(OnboardingAction::TourBack, cx, on_action);
+                let back_btn = kit::button(
+                    theme,
+                    SharedString::from("tour-back"),
+                    workspace_text(lang, "Back", "Kembali").to_string(),
+                    kit::Weight::Normal,
+                    true,
+                    invoke_shared(&back_click),
+                );
+                nav_btns = nav_btns.child(track_control(
+                    "tour-back",
+                    true,
+                    false,
+                    back_btn,
+                    back_click,
+                    &mut nav,
+                    window,
+                    cx,
+                ));
             }
+            if is_last {
+                let finish_click = make_click(skip_action, cx, on_action);
+                let finish_btn = kit::button(
+                    theme,
+                    SharedString::from("tour-finish"),
+                    workspace_text(lang, "Finish", "Selesai").to_string(),
+                    kit::Weight::Primary,
+                    true,
+                    invoke_shared(&finish_click),
+                );
+                nav_btns = nav_btns.child(track_control(
+                    "tour-finish",
+                    true,
+                    false,
+                    finish_btn,
+                    finish_click,
+                    &mut nav,
+                    window,
+                    cx,
+                ));
+            } else {
+                let next_click = make_click(OnboardingAction::TourNext, cx, on_action);
+                let next_btn = kit::button(
+                    theme,
+                    SharedString::from("tour-next"),
+                    workspace_text(lang, "Next", "Lanjut").to_string(),
+                    kit::Weight::Primary,
+                    true,
+                    invoke_shared(&next_click),
+                );
+                nav_btns = nav_btns.child(track_control(
+                    "tour-next",
+                    true,
+                    false,
+                    next_btn,
+                    next_click,
+                    &mut nav,
+                    window,
+                    cx,
+                ));
+            }
+            footer = footer.child(nav_btns);
+            content = content.child(footer);
         }
 
         // Reopen Verify tab (non-destructive live verification)
@@ -2247,6 +3049,26 @@ mod tests {
             assert_ne!(locked_on, locked_off);
             assert!(locked_on.contains("ROCKY_PROPOSE_RULE"));
             assert!(locked_off.contains("ROCKY_MCP_WRITE"));
+        }
+    }
+
+    #[test]
+    fn tour_preview_chips_read_in_both_languages() {
+        assert_eq!(preview_turns_chip(UiLang::En), "4 turns");
+        assert_eq!(preview_turns_chip(UiLang::Id), "4 putaran");
+        assert_eq!(preview_result_chip(UiLang::En), "Result / ?");
+        assert_eq!(preview_result_chip(UiLang::Id), "Hasil / ?");
+        assert_eq!(preview_tier_chip(UiLang::En), "Test anchored");
+        assert_eq!(preview_tier_chip(UiLang::Id), "Terikat tes");
+        assert_eq!(preview_local_chip(UiLang::En), "Local only");
+        assert_eq!(preview_local_chip(UiLang::Id), "Hanya lokal");
+        for chip in [
+            preview_turns_chip(UiLang::Id),
+            preview_result_chip(UiLang::Id),
+            preview_tier_chip(UiLang::Id),
+            preview_local_chip(UiLang::Id),
+        ] {
+            assert!(!chip.contains('_'), "{chip} leaked a slug separator");
         }
     }
 

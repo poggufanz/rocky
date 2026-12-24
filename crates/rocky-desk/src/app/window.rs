@@ -265,7 +265,7 @@ pub fn run(rocky_home: PathBuf, opts: RunOptions) {
             let (worker_tx, worker_rx) = mpsc::channel::<ConnectDone>();
             let state = ConnState::new(3, 300_000);
             let detected = detect_ui_lang();
-            let ctl = Controller {
+            let mut ctl = Controller {
                 model: Model::new(),
                 timeline_fetch: TimelineFetch::new(),
                 notifier: Notifier::default(),
@@ -295,6 +295,11 @@ pub fn run(rocky_home: PathBuf, opts: RunOptions) {
             let (notified, notified_unreadable) = NotifiedStore::load(&notified_path);
             let theme_path = desk_dir(&ctl.rocky_home).join("theme");
             let theme_pref = theme_pref::load(&theme_path);
+            let lang_path = desk_dir(&ctl.rocky_home).join("lang");
+            let lang_pref = theme_pref::load_lang(&lang_path);
+            let whats_new_path = desk_dir(&ctl.rocky_home).join("whats-new.json");
+            let whats_new_state = crate::whats_new::WhatsNewState::load(&whats_new_path);
+            ctl.ui_lang = crate::i18n::resolve_lang(lang_pref, detected);
             let os_theme = ThemeMode::Dark;
             let theme_mode = theme_pref::resolve(theme_pref, os_theme);
             let mut log = log;
@@ -344,8 +349,10 @@ pub fn run(rocky_home: PathBuf, opts: RunOptions) {
                 search_debounce: Debounce::default(),
                 search_focus: search_focus_handle(cx),
                 activity_scroll: Default::default(),
+                rail_scroll: Default::default(),
                 sidebar_scroll: Default::default(),
                 timeline_scroll: Default::default(),
+                settings_scroll: Default::default(),
                 onboarding_scroll: Default::default(),
                 #[cfg(test)]
                 last_onboarding_nav: None,
@@ -385,6 +392,10 @@ pub fn run(rocky_home: PathBuf, opts: RunOptions) {
                 os_theme,
                 theme_mode,
                 theme_path,
+                lang_pref,
+                lang_path,
+                whats_new_state,
+                whats_new_path,
                 flow_hover: None,
                 atlas: Default::default(),
                 last_viewport_size: None,
@@ -401,6 +412,7 @@ pub fn run(rocky_home: PathBuf, opts: RunOptions) {
                 atlas_copied_until: None,
                 removed_copied_until: None,
                 modal_focus: cx.focus_handle().tab_stop(false),
+                return_focus: None,
                 // Ordered before every control (they use 0) and never a stop
                 // itself, so the first Tab lands on a workspace control.
                 root_focus: cx.focus_handle().tab_index(-1).tab_stop(false),

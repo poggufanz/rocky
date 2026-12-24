@@ -47,6 +47,8 @@ pub enum Msg {
     Status(Status),
     NoAgents,
     UnknownRepo,
+    /// Sidebar grouping for cards with no git root and no recorded working directory.
+    NoRepository,
     /// The main agent's row and notice label.
     MainAgent,
     /// A subagent label, which is a system name and never translated.
@@ -175,6 +177,7 @@ fn samples() -> Vec<Msg> {
         Msg::Status(Status::Ended),
         Msg::NoAgents,
         Msg::UnknownRepo,
+        Msg::NoRepository,
         Msg::MainAgent,
         Msg::AgentName {
             label: "Explore aaaaaaaa".into(),
@@ -322,6 +325,7 @@ pub fn en(m: &Msg) -> String {
         .to_string(),
         Msg::NoAgents => "No agents recorded yet.".to_string(),
         Msg::UnknownRepo => "unknown repo".to_string(),
+        Msg::NoRepository => "No repository".to_string(),
         Msg::MainAgent => "main".to_string(),
         Msg::AgentName { label } => label.clone(),
         Msg::Session { short } => format!("session {short}"),
@@ -364,7 +368,7 @@ pub fn en(m: &Msg) -> String {
         Msg::Outcome(o) => outcome_en(*o).to_string(),
         Msg::ConnVersionMismatch => "daemon version mismatch, needs update.".to_string(),
         Msg::ConnUnverified => "daemon could not be verified.".to_string(),
-        Msg::ConnDisconnected => "daemon disconnected.".to_string(),
+        Msg::ConnDisconnected => "Local service isn't connected.".to_string(),
         Msg::ConnTiedToJob => "daemon tied to launcher job.".to_string(),
         Msg::ConnKeepsCrashing => "daemon keeps crashing.".to_string(),
         Msg::ConnUnresponsive => "Rocky is not responding.".to_string(),
@@ -433,6 +437,7 @@ pub fn id(m: &Msg) -> String {
         .to_string(),
         Msg::NoAgents => "Belum ada agen yang tercatat.".to_string(),
         Msg::UnknownRepo => "repo tidak dikenal".to_string(),
+        Msg::NoRepository => "Tanpa repositori".to_string(),
         Msg::MainAgent => "utama".to_string(),
         Msg::AgentName { label } => label.clone(),
         Msg::Session { short } => format!("sesi {short}"),
@@ -473,7 +478,7 @@ pub fn id(m: &Msg) -> String {
         Msg::Outcome(o) => outcome_id(*o).to_string(),
         Msg::ConnVersionMismatch => "versi daemon tidak cocok, perlu pembaruan.".to_string(),
         Msg::ConnUnverified => "daemon tidak dapat diverifikasi.".to_string(),
-        Msg::ConnDisconnected => "daemon terputus.".to_string(),
+        Msg::ConnDisconnected => "Layanan lokal belum terhubung.".to_string(),
         Msg::ConnTiedToJob => "daemon terikat ke proses peluncur.".to_string(),
         Msg::ConnKeepsCrashing => "daemon terus crash.".to_string(),
         Msg::ConnUnresponsive => "Rocky tidak merespons.".to_string(),

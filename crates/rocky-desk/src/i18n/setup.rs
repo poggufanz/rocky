@@ -140,6 +140,15 @@ pub enum SetupMsg {
     /// Short chip forms of the capture failure and polling lines.
     CaptureFailed,
     CapturePolling,
+    /// Header for the catch-all repo status category (starting, polling,
+    /// elsewhere, undecided, or declined repos).
+    RepoCategoryOther,
+    /// Collapsed worktree disclosure label; `size` is a formatted MiB total
+    /// (empty when every worktree is 0 bytes, so no size is shown).
+    WorktreesSummary {
+        n: usize,
+        size: String,
+    },
     SettingsGeneral,
     SettingsRecords,
     SettingsNotifications,
@@ -172,6 +181,11 @@ pub enum SetupMsg {
     },
     DeleteConfirm,
     DeleteCancel,
+    /// `harness` is the tool's display name and never translated.
+    HarnessDisconnectAsk {
+        harness: String,
+    },
+    HarnessDisconnectConfirm,
     WorktreeMissing,
     RemoveRocky,
     RemoveAsk,
@@ -451,6 +465,15 @@ pub(super) fn setup_samples() -> Vec<SetupMsg> {
         SetupMsg::CaptureElsewhere,
         SetupMsg::CaptureFailed,
         SetupMsg::CapturePolling,
+        SetupMsg::RepoCategoryOther,
+        SetupMsg::WorktreesSummary {
+            n: 18,
+            size: "62.4 MiB".into(),
+        },
+        SetupMsg::WorktreesSummary {
+            n: 1,
+            size: String::new(),
+        },
         SetupMsg::SettingsGeneral,
         SetupMsg::SettingsRecords,
         SetupMsg::SettingsNotifications,
@@ -478,6 +501,10 @@ pub(super) fn setup_samples() -> Vec<SetupMsg> {
         SetupMsg::DeleteHistoryAsk { name: "app".into() },
         SetupMsg::DeleteConfirm,
         SetupMsg::DeleteCancel,
+        SetupMsg::HarnessDisconnectAsk {
+            harness: "Claude Code".into(),
+        },
+        SetupMsg::HarnessDisconnectConfirm,
         SetupMsg::WorktreeMissing,
         SetupMsg::RemoveRocky,
         SetupMsg::RemoveAsk,
@@ -748,6 +775,18 @@ pub fn setup_en(m: &SetupMsg) -> String {
         SetupMsg::CaptureElsewhere => "another process captures this repo".to_string(),
         SetupMsg::CaptureFailed => "capture failed".to_string(),
         SetupMsg::CapturePolling => "checks every 60 seconds".to_string(),
+        SetupMsg::RepoCategoryOther => "Other".to_string(),
+        SetupMsg::WorktreesSummary { n, size } => {
+            let label = format!(
+                "{n} {}",
+                plural(*n as u64, "worktree", "worktrees")
+            );
+            if size.trim().is_empty() {
+                label
+            } else {
+                format!("{label} \u{00b7} {size}")
+            }
+        }
         SetupMsg::SettingsGeneral => "General".to_string(),
         SetupMsg::SettingsRecords => "What Rocky records".to_string(),
         SetupMsg::SettingsNotifications => "Notifications".to_string(),
@@ -798,6 +837,10 @@ pub fn setup_en(m: &SetupMsg) -> String {
         }
         SetupMsg::DeleteConfirm => "Delete".to_string(),
         SetupMsg::DeleteCancel => "Cancel".to_string(),
+        SetupMsg::HarnessDisconnectAsk { harness } => {
+            format!("Disconnect {harness}? Rocky will stop sending activity to it until you reconnect.")
+        }
+        SetupMsg::HarnessDisconnectConfirm => "Disconnect".to_string(),
         SetupMsg::WorktreeMissing => "folder is gone".to_string(),
         SetupMsg::RemoveRocky => "Remove Rocky".to_string(),
         SetupMsg::RemoveAsk => {
@@ -889,7 +932,7 @@ pub fn setup_en(m: &SetupMsg) -> String {
         SetupMsg::OnboardingChecklistHeading => "Live verification".to_string(),
         SetupMsg::OnboardingCheckDaemon => "Daemon (rockyd)".to_string(),
         SetupMsg::OnboardingCheckHooks => "Harness hooks & legacy cleanup".to_string(),
-        SetupMsg::OnboardingCheckMcp => "MCP server & propose_rule".to_string(),
+        SetupMsg::OnboardingCheckMcp => "MCP tools & rule proposals".to_string(),
         SetupMsg::OnboardingCheckActivity => "First activity or repo".to_string(),
         SetupMsg::OnboardingCheckOptional => "Optional".to_string(),
         SetupMsg::OnboardingStatusPending => "Pending".to_string(),
@@ -935,8 +978,8 @@ pub fn setup_en(m: &SetupMsg) -> String {
             "{count} hook {} need attention",
             plural(*count as u64, "target", "targets")
         ),
-        SetupMsg::OnboardingMcpReady => "MCP connected and propose_rule enabled".to_string(),
-        SetupMsg::OnboardingMcpProposeOff => "MCP ready; propose_rule is off".to_string(),
+        SetupMsg::OnboardingMcpReady => "MCP connected and rule proposals enabled".to_string(),
+        SetupMsg::OnboardingMcpProposeOff => "MCP ready; rule proposals are off".to_string(),
         SetupMsg::OnboardingMcpAttention => "MCP setup needs attention".to_string(),
         SetupMsg::OnboardingActivityDetected => "Workspace activity or repo detected".to_string(),
         SetupMsg::OnboardingActivityWaiting => {
@@ -950,7 +993,7 @@ pub fn setup_en(m: &SetupMsg) -> String {
         SetupMsg::OnboardingLegacyPending => "Will clean".to_string(),
         SetupMsg::OnboardingLegacyCleaned => "Cleaned".to_string(),
         SetupMsg::OnboardingHarnessesHeading => "Detected agent tools".to_string(),
-        SetupMsg::OnboardingProposeRuleLabel => "Rule proposals (propose_rule)".to_string(),
+        SetupMsg::OnboardingProposeRuleLabel => "Rule proposals".to_string(),
         SetupMsg::OnboardingProposeRuleNote => {
             "Allow agents to propose candidate project rules via MCP for your review.".to_string()
         }
@@ -1010,7 +1053,7 @@ pub fn setup_en(m: &SetupMsg) -> String {
         }
         SetupMsg::OnboardingWhatsNewRulesTitle => "Rule governance".to_string(),
         SetupMsg::OnboardingWhatsNewRulesDesc => {
-            "Agents can propose test-anchored project rules via propose_rule for your explicit review."
+            "Agents can propose test-anchored project rules for your explicit review."
                 .to_string()
         }
         SetupMsg::OnboardingPartialFailureNote => {
@@ -1157,6 +1200,14 @@ pub fn setup_id(m: &SetupMsg) -> String {
         SetupMsg::CaptureElsewhere => "proses lain merekam repo ini".to_string(),
         SetupMsg::CaptureFailed => "capture gagal".to_string(),
         SetupMsg::CapturePolling => "dicek tiap 60 detik".to_string(),
+        SetupMsg::RepoCategoryOther => "Lainnya".to_string(),
+        SetupMsg::WorktreesSummary { n, size } => {
+            if size.trim().is_empty() {
+                format!("{n} worktree")
+            } else {
+                format!("{n} worktree \u{00b7} {size}")
+            }
+        }
         SetupMsg::SettingsGeneral => "Umum".to_string(),
         SetupMsg::SettingsRecords => "Yang direkam Rocky".to_string(),
         SetupMsg::SettingsNotifications => "Notifikasi".to_string(),
@@ -1205,6 +1256,10 @@ pub fn setup_id(m: &SetupMsg) -> String {
         }
         SetupMsg::DeleteConfirm => "Hapus".to_string(),
         SetupMsg::DeleteCancel => "Batal".to_string(),
+        SetupMsg::HarnessDisconnectAsk { harness } => {
+            format!("Putuskan {harness}? Rocky berhenti mengirim aktivitas ke sana sampai Anda menghubungkan ulang.")
+        }
+        SetupMsg::HarnessDisconnectConfirm => "Putuskan".to_string(),
         SetupMsg::WorktreeMissing => "foldernya sudah hilang".to_string(),
         SetupMsg::RemoveRocky => "Hapus Rocky".to_string(),
         SetupMsg::RemoveAsk => {
@@ -1297,7 +1352,7 @@ pub fn setup_id(m: &SetupMsg) -> String {
         SetupMsg::OnboardingChecklistHeading => "Verifikasi langsung".to_string(),
         SetupMsg::OnboardingCheckDaemon => "Daemon (rockyd)".to_string(),
         SetupMsg::OnboardingCheckHooks => "Hook harness & pembersihan lama".to_string(),
-        SetupMsg::OnboardingCheckMcp => "Server MCP & propose_rule".to_string(),
+        SetupMsg::OnboardingCheckMcp => "Alat MCP & usulan aturan".to_string(),
         SetupMsg::OnboardingCheckActivity => "Aktivitas atau repo pertama".to_string(),
         SetupMsg::OnboardingCheckOptional => "Opsional".to_string(),
         SetupMsg::OnboardingStatusPending => "Menunggu".to_string(),
@@ -1342,8 +1397,8 @@ pub fn setup_id(m: &SetupMsg) -> String {
         SetupMsg::OnboardingHooksAttention { count } => {
             format!("{count} target hook perlu perhatian")
         }
-        SetupMsg::OnboardingMcpReady => "MCP terhubung dan propose_rule aktif".to_string(),
-        SetupMsg::OnboardingMcpProposeOff => "MCP siap; propose_rule sedang mati".to_string(),
+        SetupMsg::OnboardingMcpReady => "MCP terhubung dan usulan aturan aktif".to_string(),
+        SetupMsg::OnboardingMcpProposeOff => "MCP siap; usulan aturan sedang mati".to_string(),
         SetupMsg::OnboardingMcpAttention => "Setup MCP perlu perhatian".to_string(),
         SetupMsg::OnboardingActivityDetected => {
             "Aktivitas workspace atau repo terdeteksi".to_string()
@@ -1359,7 +1414,7 @@ pub fn setup_id(m: &SetupMsg) -> String {
         SetupMsg::OnboardingLegacyPending => "Akan dibersihkan".to_string(),
         SetupMsg::OnboardingLegacyCleaned => "Dibersihkan".to_string(),
         SetupMsg::OnboardingHarnessesHeading => "Alat agen terdeteksi".to_string(),
-        SetupMsg::OnboardingProposeRuleLabel => "Usulan aturan (propose_rule)".to_string(),
+        SetupMsg::OnboardingProposeRuleLabel => "Usulan aturan".to_string(),
         SetupMsg::OnboardingProposeRuleNote => {
             "Izinkan agen mengusulkan kandidat aturan proyek lewat MCP untuk Anda tinjau."
                 .to_string()
@@ -1404,7 +1459,7 @@ pub fn setup_id(m: &SetupMsg) -> String {
             "Rail kiri, sidebar proyek, kanvas utama, dan inspektor menjaga konteks tetap terlihat."
                 .to_string()
         }
-        SetupMsg::OnboardingWhatsNewHarnessesTitle => "Dukungan multi-harness".to_string(),
+        SetupMsg::OnboardingWhatsNewHarnessesTitle => "Dukungan banyak agen".to_string(),
         SetupMsg::OnboardingWhatsNewHarnessesDesc => {
             "Hubungkan Claude Code, Codex, Gemini CLI, Copilot CLI, Cursor, dan lainnya dari Koneksi."
                 .to_string()
@@ -1421,7 +1476,7 @@ pub fn setup_id(m: &SetupMsg) -> String {
         }
         SetupMsg::OnboardingWhatsNewRulesTitle => "Tata kelola aturan".to_string(),
         SetupMsg::OnboardingWhatsNewRulesDesc => {
-            "Agen dapat mengusulkan aturan proyek bertumpu tes lewat propose_rule untuk Anda tinjau."
+            "Agen dapat mengusulkan aturan proyek bertumpu tes untuk kamu tinjau."
                 .to_string()
         }
         SetupMsg::OnboardingPartialFailureNote => {

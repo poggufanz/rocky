@@ -4,7 +4,8 @@
 use std::collections::{HashMap, HashSet};
 
 use rocky_proto::cards::{
-    Block, BlockVia, Card, CoverageState, FlowKind, FlowStep, Importance, Sequence,
+    Block, BlockVia, Card, CoverageState, FlowKind, FlowStep, Importance, PromptOrigin, Sequence,
+    parse_prompt_envelope,
 };
 use rocky_proto::pipe::{BlockSnippet, ClientMsg, RelatedAttempt, SnippetLine};
 use rocky_proto::translate::{QuoteLang, QuoteTranslation, quote_key};
@@ -50,6 +51,10 @@ pub struct DetailModel {
     pending: HashSet<String>,
     settled_early: HashSet<String>,
     shown_original: HashSet<String>,
+    /// "What was asked" starts collapsed to a short summary for every card.
+    prompt_expanded: bool,
+    /// Stripped harness wrappers start collapsed inside the expanded prompt.
+    wrappers_expanded: bool,
 }
 
 impl DetailModel {
@@ -75,6 +80,8 @@ impl DetailModel {
             pending: HashSet::new(),
             settled_early: HashSet::new(),
             shown_original: HashSet::new(),
+            prompt_expanded: false,
+            wrappers_expanded: false,
         };
         (model, msg)
     }
@@ -84,6 +91,8 @@ impl DetailModel {
         self.pending_id = Some(id);
         self.revision_pending = false;
         self.reopened = true;
+        self.prompt_expanded = false;
+        self.wrappers_expanded = false;
         self.state = DetailState::Loading;
         self.related.clear();
         self.related_early = None;
@@ -314,6 +323,29 @@ impl DetailModel {
     pub fn card_id(&self) -> &str {
         &self.card_id
     }
+
+    /// Whether "What was asked" shows the full prompt (collapsed by default).
+    pub fn prompt_expanded(&self) -> bool {
+        self.prompt_expanded
+    }
+
+    /// Flips the full-prompt disclosure; collapsing hides the wrapper drawer too.
+    pub fn toggle_prompt(&mut self) {
+        self.prompt_expanded = !self.prompt_expanded;
+        if !self.prompt_expanded {
+            self.wrappers_expanded = false;
+        }
+    }
+
+    /// Whether the stripped system/wrapper context drawer is open.
+    pub fn wrappers_expanded(&self) -> bool {
+        self.wrappers_expanded
+    }
+
+    /// Flips the secondary wrapper-context disclosure.
+    pub fn toggle_wrappers(&mut self) {
+        self.wrappers_expanded = !self.wrappers_expanded;
+    }
 }
 
 /// Resolved display state for one quote group, accounting for translation and toggle state.
@@ -333,6 +365,17 @@ pub struct DetailView {
     pub summary: ActivitySummary,
     pub prompt: String,
     pub prompt_is_notice: bool,
+    /// Prompt with harness wrappers stripped (full body, for the collapsible
+    /// "What was asked" section); falls back to `prompt` when nothing remains.
+    pub prompt_clean: String,
+    /// Task body after generic role-preamble removal (summary source).
+    pub prompt_task: String,
+    /// Deterministic origin of the prompt (user / sub-agent / harness / slash).
+    pub prompt_origin: PromptOrigin,
+    /// Wrapper blocks removed by the envelope parser (drawer content).
+    pub prompt_wrappers: Vec<String>,
+    /// Raw recorded prompt, verbatim (Copy button target).
+    pub prompt_raw: String,
     pub meta: String,
     pub groups: Vec<QuoteGroup>,
     omitted_edits: u32,
@@ -528,12 +571,30 @@ fn build_detail_view(card: &Card, snippets: &[BlockSnippet], lang: UiLang) -> De
     });
 
     let (prompt, prompt_is_notice) = prompt_display(&card.prompt, lang);
+    let parsed = parse_prompt_envelope(&card.prompt);
+    let prompt_clean = if parsed.clean_body.trim().is_empty() {
+        prompt.clone()
+    } else if matches!(parsed.origin, PromptOrigin::SlashCommand { .. }) {
+        sanitize_single_line(&parsed.clean_body).trim().to_string()
+    } else {
+        parsed.clean_body.clone()
+    };
+    let prompt_task = if parsed.task_body.trim().is_empty() {
+        prompt_clean.clone()
+    } else {
+        parsed.task_body.clone()
+    };
     let (sequence_line, sequence_command) = build_sequence_line(card, &block_by_seq, lang).unzip();
 
     DetailView {
         summary: ActivitySummary::card(card, prompt_title(&card.prompt, lang)),
         prompt,
         prompt_is_notice,
+        prompt_clean,
+        prompt_task,
+        prompt_origin: parsed.origin,
+        prompt_wrappers: parsed.stripped_wrappers,
+        prompt_raw: card.prompt.clone(),
         meta: build_meta(card, lang),
         groups,
         omitted_edits: card.more_count,

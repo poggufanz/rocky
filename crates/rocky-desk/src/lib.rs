@@ -40,6 +40,7 @@ pub mod toast;
 pub mod translate_model;
 pub mod ui;
 pub mod view;
+pub mod whats_new;
 mod workspace_model;
 
 #[cfg(windows)]

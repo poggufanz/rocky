@@ -7,15 +7,26 @@ use crate::i18n::{Msg, SetupMsg, UiLang, tr};
 use crate::setup_settings::connected_agent_count;
 
 /// Summarizes current agent tool connections and the Settings notice list.
+/// When `setup` is `None` (local service disconnected), never report a fake "0 agents connected".
 pub(crate) fn setup_status_summary(
     lang: UiLang,
     setup: Option<&SetupHealth>,
     harness_off: &[String],
     notices: usize,
 ) -> String {
-    let agents = setup
-        .filter(|s| s.consent_state == ConsentState::Approved && s.cli_found)
-        .map_or(0, |s| connected_agent_count(&s.targets, harness_off));
+    let Some(setup) = setup else {
+        return crate::i18n::workspace_text(
+            lang,
+            "Can't check agents yet",
+            "Daftar agen belum bisa diperiksa",
+        )
+        .to_string();
+    };
+    let agents = if setup.consent_state == ConsentState::Approved && setup.cli_found {
+        connected_agent_count(&setup.targets, harness_off)
+    } else {
+        0
+    };
     tr(
         lang,
         &Msg::Setup(SetupMsg::ConnectionSummary { agents, notices }),
@@ -117,7 +128,11 @@ mod tests {
         );
         assert_eq!(
             setup_status_summary(UiLang::En, None, &[], 0),
-            "0 agents connected · 0 notices"
+            "Can't check agents yet"
+        );
+        assert_eq!(
+            setup_status_summary(UiLang::Id, None, &[], 0),
+            "Daftar agen belum bisa diperiksa"
         );
     }
 

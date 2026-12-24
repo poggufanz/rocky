@@ -322,6 +322,7 @@ fn sample_activity_row(id: &str, status: Status, updated_ms: u64) -> ActivityRow
             title: format!("Task {id}"),
             project: Some("rocky".into()),
             project_locator: Some("/work/rocky".into()),
+            project_is_folder: false,
             status,
             updated_ms,
         },
@@ -1298,6 +1299,58 @@ fn meta_splits_high_importance_part_cleanly() {
     assert_eq!(en_rows[1].meta_high.as_deref(), Some("1 important"));
     assert_eq!(en_rows[2].meta, "rocky \u{00b7} 1 edit");
     assert_eq!(en_rows[2].meta_high, None);
+}
+
+#[test]
+fn non_git_card_location_falls_back_to_cwd_then_flow_cwd() {
+    use rocky_proto::cards::{FlowKind, FlowStep};
+
+    let mut by_cwd = sample_card("c-cwd", 1_000, Some(2_000));
+    by_cwd.main_root = None;
+    by_cwd.root = String::new();
+    by_cwd.cwd = Some("C:\\Users\\me\\scratch\\notes-folder".to_string());
+    assert_eq!(repo_name(&by_cwd).as_deref(), Some("notes-folder"));
+    assert_eq!(
+        card_repo_locator(&by_cwd).as_deref(),
+        Some("C:\\Users\\me\\scratch\\notes-folder")
+    );
+    let summary = ActivitySummary::card(&by_cwd, "t".into());
+    assert!(summary.project_is_folder);
+    assert_eq!(summary.project.as_deref(), Some("notes-folder"));
+
+    // Older JSONL cards have no Card.cwd; the first flow step's cwd resolves.
+    let mut by_flow = sample_card("c-flow-cwd", 1_000, Some(2_000));
+    by_flow.main_root = None;
+    by_flow.root = String::new();
+    by_flow.cwd = None;
+    by_flow.flow = vec![FlowStep {
+        kind: FlowKind::Cmd,
+        text: "ls".to_string(),
+        ok: true,
+        dur_ms: 5,
+        seqs: Vec::new(),
+        exit_code: None,
+        error: None,
+        start_ms: None,
+        end_ms: None,
+        cwd: Some("/tmp/plain-folder".to_string()),
+        tool_use_id: None,
+        desc: None,
+    }];
+    assert_eq!(repo_name(&by_flow).as_deref(), Some("plain-folder"));
+    assert_eq!(
+        super::rows::card_cwd_fallback(&by_flow).as_deref(),
+        Some("/tmp/plain-folder")
+    );
+
+    // No root and no cwd anywhere: no location (grouped as No repository).
+    let mut nowhere = sample_card("c-nowhere", 1_000, Some(2_000));
+    nowhere.main_root = None;
+    nowhere.root = "C:\\".to_string();
+    nowhere.cwd = None;
+    assert_eq!(repo_name(&nowhere), None);
+    assert_eq!(card_repo_locator(&nowhere), None);
+    assert!(!ActivitySummary::card(&nowhere, "t".into()).project_is_folder);
 }
 
 #[test]

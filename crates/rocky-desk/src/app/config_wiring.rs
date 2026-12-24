@@ -145,15 +145,23 @@ impl DeskView {
                     }
                 }
             }
-            DeskConfigUiAction::ClearSecret(slot) => {
-                if self.ctl.outbox.is_none() {
-                    self.desk_config.clear_secrets();
-                    let msg = self.not_connected_text();
-                    self.desk_config.set_config_error(msg);
-                } else {
-                    let id = self.next_id();
-                    let msg = self.desk_config.build_clear_secret(id, slot, now);
-                    self.send_config_msg(msg);
+            DeskConfigUiAction::AskClearSecret(slot) => {
+                self.desk_config.ask_clear_secret(slot);
+            }
+            DeskConfigUiAction::CancelClearSecret => {
+                self.desk_config.cancel_clear_secret();
+            }
+            DeskConfigUiAction::ConfirmClearSecret(slot) => {
+                if self.desk_config.confirm_clear_secret(slot) {
+                    if self.ctl.outbox.is_none() {
+                        self.desk_config.clear_secrets();
+                        let msg = self.not_connected_text();
+                        self.desk_config.set_config_error(msg);
+                    } else {
+                        let id = self.next_id();
+                        let msg = self.desk_config.build_clear_secret(id, slot, now);
+                        self.send_config_msg(msg);
+                    }
                 }
             }
             DeskConfigUiAction::SetDecisionEngine(engine) => {
@@ -196,6 +204,30 @@ impl DeskView {
                     let id = self.next_id();
                     if let Some(msg) = self.desk_config.build_pack_act(id, pack_id, action, now) {
                         self.send_config_msg(msg);
+                    }
+                }
+            }
+            DeskConfigUiAction::AskRemovePack { pack_id } => {
+                self.desk_config.ask_remove_pack(&pack_id);
+            }
+            DeskConfigUiAction::CancelRemovePack => {
+                self.desk_config.cancel_remove_pack();
+            }
+            DeskConfigUiAction::ConfirmRemovePack { pack_id } => {
+                if self.desk_config.confirm_remove_pack(&pack_id) {
+                    if self.ctl.outbox.is_none() {
+                        let msg = self.not_connected_text();
+                        self.desk_config.set_packs_error(msg);
+                    } else {
+                        let id = self.next_id();
+                        if let Some(msg) = self.desk_config.build_pack_act(
+                            id,
+                            pack_id,
+                            rocky_proto::config::PackAction::Remove,
+                            now,
+                        ) {
+                            self.send_config_msg(msg);
+                        }
                     }
                 }
             }

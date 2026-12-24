@@ -78,7 +78,7 @@ fn ready_card<T: 'static>(
         &format!("detail-prompt:{card_id}"),
         theme,
         lang,
-        &view.prompt,
+        &view.prompt_clean,
         prompt_style,
     );
 

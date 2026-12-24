@@ -292,6 +292,9 @@ impl DeskView {
                 cx.notify();
             }
             OnboardingAction::GoStep(step) => {
+                if step == OnboardingStep::Tour && self.onboarding.step != OnboardingStep::Tour {
+                    self.onboarding.tour.reset();
+                }
                 self.onboarding.step = step;
                 self.onboarding_scroll.set_offset(Default::default());
                 cx.notify();
@@ -300,8 +303,79 @@ impl DeskView {
                 self.onboarding.tour_tab = tab;
                 cx.notify();
             }
-            OnboardingAction::CompleteToWorkspace => self.complete_onboarding_to_workspace(cx),
-            OnboardingAction::CloseReopen => self.close_reopen_onboarding(cx),
+            OnboardingAction::TourNext => {
+                self.onboarding.tour.advance();
+                self.onboarding_scroll.set_offset(Default::default());
+                cx.notify();
+            }
+            OnboardingAction::TourBack => {
+                self.onboarding.tour.back();
+                self.onboarding_scroll.set_offset(Default::default());
+                cx.notify();
+            }
+            OnboardingAction::TourToggleSample => {
+                match self.onboarding.tour.step {
+                    0 => {
+                        self.onboarding.tour.step1_fix_revealed =
+                            !self.onboarding.tour.step1_fix_revealed
+                    }
+                    1 => {
+                        self.onboarding.tour.step2_hook_preview =
+                            !self.onboarding.tour.step2_hook_preview
+                    }
+                    2 => {
+                        self.onboarding.tour.step3_changes_shown =
+                            !self.onboarding.tour.step3_changes_shown
+                    }
+                    4 => {
+                        self.onboarding.tour.step5_search_active =
+                            !self.onboarding.tour.step5_search_active
+                    }
+                    _ => {}
+                }
+                cx.notify();
+            }
+            OnboardingAction::TourToggleHistory => {
+                self.onboarding.tour.step3_history_shown =
+                    !self.onboarding.tour.step3_history_shown;
+                cx.notify();
+            }
+            OnboardingAction::TourTryApproval => {
+                self.onboarding.tour.step4_approval =
+                    crate::onboarding_view::TourApprovalState::Confirming;
+                cx.notify();
+            }
+            OnboardingAction::TourConfirmSampleApproval => {
+                self.onboarding.tour.step4_approval =
+                    crate::onboarding_view::TourApprovalState::ApprovedSample;
+                cx.notify();
+            }
+            OnboardingAction::TourCancelSampleApproval => {
+                self.onboarding.tour.step4_approval =
+                    crate::onboarding_view::TourApprovalState::Idle;
+                cx.notify();
+            }
+            OnboardingAction::ToggleWhatsNewEarlier => {
+                self.onboarding.whats_new_earlier_open = !self.onboarding.whats_new_earlier_open;
+                cx.notify();
+            }
+            OnboardingAction::CompleteToWorkspace => {
+                if self
+                    .whats_new_state
+                    .record_onboarding_baseline(env!("CARGO_PKG_VERSION"))
+                {
+                    let _ = self.whats_new_state.save(&self.whats_new_path);
+                }
+                self.complete_onboarding_to_workspace(cx);
+            }
+            OnboardingAction::CloseReopen => {
+                if self.onboarding.step == OnboardingStep::WhatsNew
+                    && self.whats_new_state.mark_seen(env!("CARGO_PKG_VERSION"))
+                {
+                    let _ = self.whats_new_state.save(&self.whats_new_path);
+                }
+                self.close_reopen_onboarding(cx);
+            }
         }
     }
 }

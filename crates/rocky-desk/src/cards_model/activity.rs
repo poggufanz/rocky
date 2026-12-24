@@ -7,8 +7,8 @@ use rocky_proto::paths::canonical_path;
 use rocky_proto::pipe::{AgentKey, AgentStatus, Status};
 
 use super::{
-    CardsModel, FileChip, StatusFilter, WorkspaceCards, card_repo_locator, repo_name,
-    sanitize_single_line,
+    CardsModel, FileChip, StatusFilter, WorkspaceCards, card_location, card_repo_locator,
+    repo_name, sanitize_single_line,
 };
 use crate::atlas_model::{ProjectId, project_id};
 use crate::i18n::UiLang;
@@ -28,6 +28,9 @@ pub struct ActivitySummary {
     pub title: String,
     pub project: Option<String>,
     pub project_locator: Option<String>,
+    /// True when `project` is a plain working folder (non-git `cwd` fallback)
+    /// rather than a git repository name.
+    pub project_is_folder: bool,
     pub status: Status,
     pub updated_ms: u64,
 }
@@ -43,6 +46,7 @@ impl ActivitySummary {
             title,
             project: repo_name(card),
             project_locator: card_repo_locator(card),
+            project_is_folder: card_location(card).is_some_and(|(_, _, folder)| folder),
             status: match card.status {
                 CardStatus::Open => Status::Working,
                 CardStatus::Done => Status::Done,
@@ -59,6 +63,7 @@ impl ActivitySummary {
             title: session_title(agent, lang),
             project: agent_project_name(agent),
             project_locator: agent_project_locator(agent),
+            project_is_folder: false,
             status: agent.status,
             updated_ms: agent.last_event_ms,
         }

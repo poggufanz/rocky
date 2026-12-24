@@ -8,7 +8,7 @@ use rocky_proto::pipe::{
 };
 use rocky_proto::settings::{CURRENT_ONBOARDING_VERSION, Settings};
 
-use crate::i18n::{CardMsg, Msg, SetupMsg, UiLang, tr};
+use crate::i18n::{CardMsg, Msg, SetupMsg, UiLang, tr, workspace_text};
 use crate::requests::{Outcome, RequestKind};
 use crate::settings_view::View;
 use crate::setup_lines::target_line;
@@ -158,8 +158,38 @@ pub fn legacy_hook_label(kind: &str) -> SetupMsg {
     match kind {
         "claude_code_agent_event" => SetupMsg::OnboardingLegacyClaudeEvent,
         other => SetupMsg::OnboardingLegacyGeneric {
-            kind: other.to_string(),
+            kind: humanize_kind(other),
         },
+    }
+}
+
+/// One daemon target kind as words a person would use, in both languages.
+/// Known kinds map to friendly labels; anything else is spelled out with
+/// separators removed instead of showing the raw slug.
+pub fn target_kind_label(lang: UiLang, kind: &str) -> String {
+    match kind {
+        "agent-hooks" => workspace_text(lang, "Agent hooks", "Hook agen"),
+        "desk-hooks" => workspace_text(lang, "Desk hooks", "Hook desk"),
+        "mcp" => workspace_text(lang, "MCP server", "Server MCP"),
+        "shell-hook" => workspace_text(lang, "Shell hook", "Hook shell"),
+        "hooks" => workspace_text(lang, "Hooks", "Hook"),
+        other => return humanize_kind(other),
+    }
+    .to_string()
+}
+
+/// A raw kind slug as a readable phrase: separators become spaces and the
+/// first letter is capitalized.
+pub fn humanize_kind(kind: &str) -> String {
+    let spaced: String = kind
+        .chars()
+        .map(|c| if c == '_' || c == '-' { ' ' } else { c })
+        .collect();
+    let trimmed = spaced.trim();
+    let mut chars = trimmed.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => String::new(),
     }
 }
 
@@ -395,7 +425,7 @@ pub fn build_checklist(ctx: &ChecklistContext<'_>) -> [CheckRow; 4] {
             detail: dependent_waiting_detail.clone(),
             status: CheckStatus::Pending,
             blocking: true,
-            retry: Some(CheckRetryAction::Plan),
+            retry: None,
         }
     } else if checking_setup {
         CheckRow {
@@ -491,7 +521,7 @@ pub fn build_checklist(ctx: &ChecklistContext<'_>) -> [CheckRow; 4] {
             detail: dependent_waiting_detail,
             status: CheckStatus::Pending,
             blocking: true,
-            retry: Some(CheckRetryAction::Plan),
+            retry: None,
         }
     } else if checking_setup {
         CheckRow {
@@ -564,6 +594,15 @@ pub fn build_checklist(ctx: &ChecklistContext<'_>) -> [CheckRow; 4] {
             title: SetupMsg::OnboardingCheckActivity,
             detail: SetupMsg::OnboardingActivityWaiting,
             status: CheckStatus::Checking,
+            blocking: false,
+            retry: None,
+        }
+    } else if !daemon_connected {
+        CheckRow {
+            id: CheckRowId::Activity,
+            title: SetupMsg::OnboardingCheckActivity,
+            detail: SetupMsg::OnboardingActivityWaiting,
+            status: CheckStatus::Pending,
             blocking: false,
             retry: None,
         }
@@ -670,11 +709,79 @@ pub enum PlanFailure {
     NotConnected,
 }
 
+/// Interactive simulation state for Step 4 (Knowledge & Inbox) of the Guided Tour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TourApprovalState {
+    #[default]
+    Idle,
+    Confirming,
+    ApprovedSample,
+}
+
+/// Interactive 5-step Guided Onboarding Tour state (100% local, sample-only).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuidedTourState {
+    /// Zero-based step index `0..=4` (1: Memory, 2: Connections, 3: Activity, 4: Knowledge/Inbox, 5: Atlas/Shortcuts).
+    pub step: u8,
+    pub direction_forward: bool,
+    pub step1_fix_revealed: bool,
+    pub step2_hook_preview: bool,
+    pub step3_changes_shown: bool,
+    pub step3_history_shown: bool,
+    pub step4_approval: TourApprovalState,
+    pub step5_search_active: bool,
+}
+
+impl Default for GuidedTourState {
+    fn default() -> Self {
+        Self {
+            step: 0,
+            direction_forward: true,
+            step1_fix_revealed: false,
+            step2_hook_preview: false,
+            step3_changes_shown: false,
+            step3_history_shown: false,
+            step4_approval: TourApprovalState::Idle,
+            step5_search_active: false,
+        }
+    }
+}
+
+impl GuidedTourState {
+    pub const TOTAL_STEPS: u8 = 5;
+
+    pub fn advance(&mut self) -> bool {
+        if self.step + 1 < Self::TOTAL_STEPS {
+            self.step += 1;
+            self.direction_forward = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn back(&mut self) -> bool {
+        if self.step > 0 {
+            self.step -= 1;
+            self.direction_forward = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
 #[derive(Debug)]
 pub struct OnboardingModel {
     pub mode: OnboardingMode,
     pub step: OnboardingStep,
     pub tour_tab: TourTab,
+    pub tour: GuidedTourState,
+    pub whats_new_earlier_open: bool,
     pub rows: Vec<PlanRow>,
     pub plan_targets: Vec<SetupTarget>,
     pub harness_off: Vec<String>,
@@ -702,6 +809,8 @@ impl Default for OnboardingModel {
             mode: OnboardingMode::Fresh,
             step: OnboardingStep::Setup,
             tour_tab: TourTab::ActivityCards,
+            tour: GuidedTourState::default(),
+            whats_new_earlier_open: false,
             rows: Vec::new(),
             plan_targets: Vec::new(),
             harness_off: Vec::new(),
@@ -1201,6 +1310,44 @@ mod tests {
             kind: "claude_code_agent_event".into(),
             path: "C:/Users/me/.claude/settings.json".into(),
         }
+    }
+
+    #[test]
+    fn target_kinds_read_as_words_in_both_languages() {
+        let cases = [
+            ("agent-hooks", "Agent hooks", "Hook agen"),
+            ("desk-hooks", "Desk hooks", "Hook desk"),
+            ("mcp", "MCP server", "Server MCP"),
+            ("shell-hook", "Shell hook", "Hook shell"),
+            ("hooks", "Hooks", "Hook"),
+        ];
+        for (kind, en, id) in cases {
+            assert_eq!(target_kind_label(UiLang::En, kind), en, "{kind} EN");
+            assert_eq!(target_kind_label(UiLang::Id, kind), id, "{kind} ID");
+            assert!(!en.contains('_'), "{kind} EN leaked a slug separator");
+            assert!(!id.contains('_'), "{kind} ID leaked a slug separator");
+        }
+        // Unknown kinds are spelled out, never shown as raw slugs.
+        assert_eq!(
+            target_kind_label(UiLang::En, "some_new_kind"),
+            "Some new kind"
+        );
+        assert_eq!(
+            humanize_kind("claude_code_agent_event"),
+            "Claude code agent event"
+        );
+        assert_eq!(humanize_kind(""), "");
+        // Legacy fallback carries the humanized kind, not the slug.
+        assert_eq!(
+            legacy_hook_label("some_new_kind"),
+            SetupMsg::OnboardingLegacyGeneric {
+                kind: "Some new kind".into(),
+            }
+        );
+        assert_eq!(
+            legacy_hook_label("claude_code_agent_event"),
+            SetupMsg::OnboardingLegacyClaudeEvent
+        );
     }
 
     fn ok_enable() -> io::Result<()> {

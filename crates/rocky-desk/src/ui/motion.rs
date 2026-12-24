@@ -15,21 +15,27 @@ use crate::ui::theme::{HairlineExt, ThemeMode, ThemePalette};
 
 const MAX_STAGGER_INDEX: usize = 8;
 const TIMELINE_MAX_STAGGER: usize = 4;
-const ENTER_RUN_MS: u32 = 150;
+const ENTER_RUN_MS: u32 = 170;
 const ENTER_STEP_MS: u32 = 20;
 const ENTER_OFFSET_PX: f32 = 6.0;
 const POPOVER_RUN_MS: u64 = 120;
+#[allow(dead_code)]
+pub(crate) const POPOVER_EXIT_MS: u64 = 90;
 const POPOVER_OFFSET_PX: f32 = -4.0;
-pub(crate) const TOOLTIP_ENTER_MS: u64 = 220;
-pub(crate) const TOOLTIP_EXIT_MS: u64 = 130;
-pub(crate) const TOOLTIP_ENTER_TRAVEL_PX: f32 = 8.0;
-pub(crate) const TOOLTIP_EXIT_TRAVEL_PX: f32 = 4.0;
+pub(crate) const TOOLTIP_ENTER_MS: u64 = 160;
+pub(crate) const TOOLTIP_EXIT_MS: u64 = 100;
+pub(crate) const TOOLTIP_ENTER_TRAVEL_PX: f32 = 3.0;
+pub(crate) const TOOLTIP_EXIT_TRAVEL_PX: f32 = 3.0;
 const RAIL_INDICATOR_RUN_MS: u64 = 140;
-const MODAL_RUN_MS: u64 = 150;
-const EVIDENCE_FADE_RUN_MS: u64 = 120;
+const MODAL_RUN_MS: u64 = 170;
+#[allow(dead_code)]
+pub(crate) const MODAL_EXIT_MS: u64 = 120;
+const EVIDENCE_FADE_RUN_MS: u64 = 140;
 const EVIDENCE_MIN_OPACITY: f32 = 0.6;
-const SLIDE_RIGHT_RUN_MS: u64 = 160;
-const SLIDE_RIGHT_OFFSET_PX: f32 = 10.0;
+const SLIDE_RIGHT_RUN_MS: u64 = 180;
+const SLIDE_RIGHT_OFFSET_PX: f32 = 8.0;
+pub(crate) const TOUR_STEP_ENTER_MS: u64 = 180;
+pub(crate) const TOUR_STEP_OFFSET_PX: f32 = 8.0;
 const TIMELINE_DELAY_MS: u32 = 0;
 const TIMELINE_RUN_MS: u32 = 100;
 const TIMELINE_STEP_MS: u32 = 20;
@@ -74,9 +80,78 @@ static REDUCED_MOTION_CACHE: AtomicU8 = AtomicU8::new(REDUCED_UNINIT);
 static REDUCED_MOTION_QUERIES: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
+/// Evaluates a 1D cubic-bezier curve `B(u)` for control points `(0,0), (x1,y1), (x2,y2), (1,1)`
+/// using Newton-Raphson iteration with bisection fallback.
+pub(crate) fn cubic_bezier(x1: f32, y1: f32, x2: f32, y2: f32, t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    if t <= 0.0 || t >= 1.0 {
+        return t;
+    }
+    let sample_x = |u: f32| {
+        let inv = 1.0 - u;
+        3.0 * inv * inv * u * x1 + 3.0 * inv * u * u * x2 + u * u * u
+    };
+    let sample_dx = |u: f32| {
+        let inv = 1.0 - u;
+        3.0 * inv * inv * x1 + 6.0 * inv * u * (x2 - x1) + 3.0 * u * u * (1.0 - x2)
+    };
+    let sample_y = |u: f32| {
+        let inv = 1.0 - u;
+        3.0 * inv * inv * u * y1 + 3.0 * inv * u * u * y2 + u * u * u
+    };
+    let mut u = t;
+    for _ in 0..6 {
+        let err = sample_x(u) - t;
+        if err.abs() < 1e-5 {
+            return sample_y(u).clamp(0.0, 1.0);
+        }
+        let dx = sample_dx(u);
+        if dx.abs() < 1e-6 {
+            break;
+        }
+        u = (u - err / dx).clamp(0.0, 1.0);
+    }
+    let (mut lo, mut hi) = (0.0_f32, 1.0_f32);
+    for _ in 0..16 {
+        let mid = 0.5 * (lo + hi);
+        if sample_x(mid) < t {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    sample_y(0.5 * (lo + hi)).clamp(0.0, 1.0)
+}
+
+/// Design-spec enter curve: cubic-bezier(0.2, 0.8, 0.2, 1.0).
+pub(crate) fn ease_enter(t: f32) -> f32 {
+    cubic_bezier(0.2, 0.8, 0.2, 1.0, t)
+}
+
+/// Design-spec exit curve: cubic-bezier(0.4, 0.0, 1.0, 1.0).
+#[allow(dead_code)]
+pub(crate) fn ease_exit(t: f32) -> f32 {
+    cubic_bezier(0.4, 0.0, 1.0, 1.0, t)
+}
+
+/// Design-spec move/indicator curve: cubic-bezier(0.2, 0.0, 0.0, 1.0).
+#[allow(dead_code)]
+pub(crate) fn ease_move(t: f32) -> f32 {
+    cubic_bezier(0.2, 0.0, 0.0, 1.0, t)
+}
+
 fn query_os_reduced_motion() -> bool {
     #[cfg(test)]
     REDUCED_MOTION_QUERIES.fetch_add(1, Ordering::Relaxed);
+    if let Ok(val) = std::env::var("ROCKY_REDUCED_MOTION") {
+        let v = val.trim().to_ascii_lowercase();
+        if matches!(v.as_str(), "1" | "true" | "yes" | "on") {
+            return true;
+        }
+        if matches!(v.as_str(), "0" | "false" | "no" | "off") {
+            return false;
+        }
+    }
     #[cfg(windows)]
     {
         use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -94,10 +169,47 @@ fn query_os_reduced_motion() -> bool {
         };
         ok != 0 && enabled == 0
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        linux_reduced_motion()
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         false
     }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_reduced_motion() -> bool {
+    if let Ok(out) = std::process::Command::new("gsettings")
+        .args(["get", "org.gnome.desktop.interface", "enable-animations"])
+        .output()
+        && out.status.success()
+    {
+        let text = String::from_utf8_lossy(&out.stdout);
+        if text.trim().eq_ignore_ascii_case("false") {
+            return true;
+        }
+    }
+    let config_dir = std::env::var_os("XDG_CONFIG_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config")));
+    if let Some(dir) = config_dir {
+        for sub in ["gtk-4.0/settings.ini", "gtk-3.0/settings.ini"] {
+            if let Ok(contents) = std::fs::read_to_string(dir.join(sub)) {
+                for line in contents.lines() {
+                    let line = line.trim();
+                    if let Some(val) = line.strip_prefix("gtk-enable-animations")
+                        && let Some((_, rhs)) = val.split_once('=')
+                        && matches!(rhs.trim().to_ascii_lowercase().as_str(), "0" | "false")
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Refreshes the cached OS reduced-motion preference and returns `(value, changed)`.
@@ -372,7 +484,30 @@ fn enter_staggered<E: Styled + IntoElement + 'static>(
     )
 }
 
-/// Fades in from 0 to 1 and slides in from 10 px on the right over 160 ms.
+/// Directional 180 ms slide (8 px) for Guided Onboarding Tour steps and What's New switches.
+/// `forward = true` slides in from the right (+8 -> 0); `forward = false` slides in from the left (-8 -> 0).
+pub(crate) fn step_transition<E: Styled + IntoElement + 'static>(
+    el: E,
+    id: impl Into<ElementId>,
+    forward: bool,
+) -> AnimationElement<E> {
+    if prefers_reduced_motion() {
+        return el.with_animation(id, Animation::new(REDUCED_DURATION), |el, _| {
+            el.opacity(1.0).relative().left(px(0.0))
+        });
+    }
+    let dir = if forward { 1.0 } else { -1.0 };
+    el.with_animation(
+        id,
+        Animation::new(Duration::from_millis(TOUR_STEP_ENTER_MS)).with_easing(ease_enter),
+        move |el, delta| {
+            let offset = dir * TOUR_STEP_OFFSET_PX * (1.0 - delta);
+            el.opacity(delta).relative().left(px(offset))
+        },
+    )
+}
+
+/// Fades in from 0 to 1 and slides in from 8 px on the right over 180 ms.
 pub(crate) fn slide_from_right<E: Styled + IntoElement + 'static>(
     el: E,
     id: impl Into<ElementId>,
@@ -385,7 +520,7 @@ pub(crate) fn slide_from_right<E: Styled + IntoElement + 'static>(
     }
     el.with_animation(
         id,
-        Animation::new(Duration::from_millis(SLIDE_RIGHT_RUN_MS)).with_easing(ease_out_quint()),
+        Animation::new(Duration::from_millis(SLIDE_RIGHT_RUN_MS)).with_easing(ease_enter),
         |el, delta| {
             let (opacity, offset) = slide_frame(delta, false);
             el.opacity(opacity).relative().left(px(offset))
@@ -636,5 +771,26 @@ mod tests {
         assert_eq!(stagger(-1.0, 4, 30, 220), 0.0);
         assert_eq!(stagger(1.5, 0, 30, 220), 1.0);
         assert_eq!(stagger(2.0, 5, 40, 180), 1.0);
+    }
+
+    #[test]
+    fn cubic_bezier_curves_are_monotonic_and_hit_endpoints() {
+        for curve in [ease_enter, ease_exit, ease_move] {
+            assert_eq!(curve(0.0), 0.0);
+            assert_eq!(curve(1.0), 1.0);
+            let mut prev = 0.0;
+            for step in 1..=20 {
+                let t = step as f32 / 20.0;
+                let y = curve(t);
+                assert!(
+                    y >= prev - 1e-4 && y <= 1.0,
+                    "non-monotonic at t={t}: {y} < {prev}"
+                );
+                prev = y;
+            }
+        }
+        // Enter decelerates quickly (y(0.5) > 0.5), exit accelerates (y(0.5) < 0.5).
+        assert!(ease_enter(0.5) > 0.5);
+        assert!(ease_exit(0.5) < 0.5);
     }
 }

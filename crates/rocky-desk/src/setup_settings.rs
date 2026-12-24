@@ -2,14 +2,17 @@
 //! decisions, history deletion and Remove Rocky. Rendering lives in
 //! `ui/setup_settings.rs`; nothing here touches the wire or the window.
 
-use std::{collections::BTreeMap, io};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io,
+};
 
 use rocky_proto::pipe::{
     CaptureHealth, CaptureState, ConsentState, PendingRepo, RepoDecisionState, RepoEntry,
     ServerMsg, SetupHealth, SetupTarget, TargetHealth, TargetState,
 };
 
-use crate::i18n::{Msg, SetupMsg, UiLang, workspace_text};
+use crate::i18n::{Msg, SetupMsg, UiLang};
 use crate::requests::{Outcome, RequestKind, Requests};
 use crate::root_match::same_root;
 use crate::settings_view::View;
@@ -54,14 +57,6 @@ pub enum HarnessConnection {
 }
 
 impl HarnessRow {
-    pub(crate) fn version_notice(&self, lang: UiLang) -> Option<&'static str> {
-        (self.harness != SHELL_HARNESS).then_some(workspace_text(
-            lang,
-            "Not reported by daemon",
-            "Tidak dilaporkan oleh daemon",
-        ))
-    }
-
     pub fn connection(&self) -> HarnessConnection {
         if !self.on {
             return HarnessConnection::Off;
@@ -74,7 +69,9 @@ impl HarnessRow {
     }
 }
 
-/// The tool's own name for a harness id; an unknown id shows as it is.
+/// The tool's own name for a harness id, so a raw lowercase id never reaches
+/// the UI. Mirrors `HarnessKind::display_name`; a future id Rocky does not
+/// know yet shows as it is.
 pub fn harness_name(id: &str) -> String {
     match id {
         "claude-code" => "Claude Code",
@@ -83,9 +80,57 @@ pub fn harness_name(id: &str) -> String {
         "gemini-cli" => "Gemini CLI",
         "cursor" => "Cursor",
         "antigravity" => "Antigravity",
+        "vscode" => "VS Code Local",
+        "opencode" => "OpenCode",
+        "pi" => "Pi",
+        "omp" => "OMP",
+        "generic" => "Generic CLI",
+        "shell" => "Shell hook",
+        "" => "Agent",
         other => other,
     }
     .to_string()
+}
+
+fn digest_bytes(mut hash: u64, bytes: &[u8]) -> u64 {
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100_0000_01b3);
+    }
+    hash
+}
+
+fn digest_field(hash: u64, text: &str) -> u64 {
+    digest_bytes(digest_bytes(hash, text.as_bytes()), &[0xff])
+}
+
+/// Digest of everything the repo banners draw per pending repo: its identity,
+/// which decision request is in flight, and its current error. Any change to
+/// the banners (a swap to a different repo at the same count, a button
+/// switching to its working label, an error line appearing) changes the
+/// digest, so the Activity feed remeasures instead of clipping stale heights.
+pub fn repo_banner_digest(
+    pending: &[PendingRepo],
+    requests: &Requests,
+    model: &SetupSettings,
+) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    hash = digest_bytes(hash, &(pending.len() as u64).to_le_bytes());
+    for repo in pending {
+        hash = digest_field(hash, &repo.main);
+        hash = digest_field(hash, &repo.key);
+        hash = digest_field(hash, &repo.name);
+        let allow = requests.pending(&RequestKind::RepoAllow(repo.main.clone()));
+        let decline = requests.pending(&RequestKind::RepoDecline(repo.main.clone()));
+        hash = digest_bytes(hash, &[u8::from(allow), u8::from(decline)]);
+        hash = digest_field(
+            hash,
+            model
+                .error(&Control::Repo(repo.main.clone()))
+                .unwrap_or_default(),
+        );
+    }
+    hash
 }
 
 /// Splits the shell hook target off the harness rows.
@@ -170,6 +215,8 @@ pub fn home_short_text(text: &str, home: Option<&str>) -> String {
 pub struct WorktreeRow {
     pub root: String,
     pub size: String,
+    /// Raw byte count behind `size`, for combined disclosure summaries.
+    pub bytes: u64,
     pub missing: bool,
 }
 
@@ -189,6 +236,8 @@ pub struct RepoRow {
     pub declined: bool,
     pub size: String,
     pub capture: Option<Msg>,
+    /// Live capture state behind `capture`, when the daemon reported one.
+    pub capture_state: Option<CaptureState>,
     /// Tone of the capture state, else of the decision.
     pub tone: Tone,
     /// Why capture failed, shown under the row.
@@ -225,6 +274,77 @@ impl RepoRow {
     pub fn offers_delete(&self) -> bool {
         self.allowed || self.declined
     }
+
+    /// Combined byte size of the repo's worktrees.
+    pub fn worktree_bytes_total(&self) -> u64 {
+        self.worktrees.iter().map(|w| w.bytes).sum()
+    }
+}
+
+/// Capture-status category a repo row is grouped under in Settings.
+/// Ordered by how much the owner's eye they need.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RepoCategory {
+    Failed,
+    Partial,
+    Capturing,
+    Other,
+}
+
+impl RepoCategory {
+    /// Categories in display (attention-priority) order.
+    pub const ORDER: [RepoCategory; 4] = [
+        RepoCategory::Failed,
+        RepoCategory::Partial,
+        RepoCategory::Capturing,
+        RepoCategory::Other,
+    ];
+}
+
+/// The category a repo row belongs to, from its live capture state.
+pub fn repo_category(row: &RepoRow) -> RepoCategory {
+    match row.capture_state {
+        Some(CaptureState::Failed) => RepoCategory::Failed,
+        Some(CaptureState::Partial) => RepoCategory::Partial,
+        Some(CaptureState::Ok) => RepoCategory::Capturing,
+        _ => RepoCategory::Other,
+    }
+}
+
+/// Localized category header label, sentence-cased for a section header.
+/// Failed/Partial/Capturing reuse the per-repo chip copy; Other is the
+/// catch-all for starting, polling, elsewhere, undecided, and declined repos.
+pub fn repo_category_label(lang: UiLang, category: RepoCategory) -> String {
+    let msg = match category {
+        RepoCategory::Failed => SetupMsg::CaptureFailed,
+        RepoCategory::Partial => SetupMsg::CapturePartial,
+        RepoCategory::Capturing => SetupMsg::CaptureOk,
+        RepoCategory::Other => SetupMsg::RepoCategoryOther,
+    };
+    let label = crate::i18n::tr(lang, &Msg::Setup(msg));
+    let mut chars = label.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => label,
+    }
+}
+
+/// Groups repo rows by capture-status category in attention order
+/// (Failed, Partial, Capturing, Other), omitting empty categories and
+/// preserving the input order inside each category.
+pub fn group_repo_rows(rows: Vec<RepoRow>) -> Vec<(RepoCategory, Vec<RepoRow>)> {
+    let mut groups: Vec<(RepoCategory, Vec<RepoRow>)> = Vec::new();
+    for category in RepoCategory::ORDER {
+        let members: Vec<RepoRow> = rows
+            .iter()
+            .filter(|r| repo_category(r) == category)
+            .cloned()
+            .collect();
+        if !members.is_empty() {
+            groups.push((category, members));
+        }
+    }
+    groups
 }
 
 /// One control that owns a request pair and can show its own error.
@@ -489,6 +609,7 @@ struct CaptureView {
     msg: Msg,
     tone: Tone,
     error: Option<String>,
+    state: CaptureState,
 }
 
 fn capture_view(row: &CaptureHealth) -> CaptureView {
@@ -509,16 +630,20 @@ fn capture_view(row: &CaptureHealth) -> CaptureView {
         msg: Msg::Setup(msg),
         tone,
         error,
+        state: row.state,
     }
 }
 
 /// A repo row's chip fields from its capture status, else from its decision:
 /// a repo still waiting for an answer asks for one, a decided repo is quiet.
-fn repo_status(cap: Option<CaptureView>, decided: bool) -> (Option<Msg>, Tone, Option<String>) {
+fn repo_status(
+    cap: Option<CaptureView>,
+    decided: bool,
+) -> (Option<Msg>, Option<CaptureState>, Tone, Option<String>) {
     match cap {
-        Some(c) => (Some(c.msg), c.tone, c.error),
-        None if decided => (None, Tone::Neutral, None),
-        None => (None, Tone::Warn, None),
+        Some(c) => (Some(c.msg), Some(c.state), c.tone, c.error),
+        None if decided => (None, None, Tone::Neutral, None),
+        None => (None, None, Tone::Warn, None),
     }
 }
 
@@ -540,7 +665,8 @@ pub fn repo_rows(
             RepoDecisionState::Declined => (SetupMsg::RepoDeclined, false, true),
             RepoDecisionState::Undecided => (SetupMsg::RepoNotAsked, false, false),
         };
-        let (capture, tone, capture_error) = repo_status(capture_of(&r.main), allowed || declined);
+        let (capture, capture_state, tone, capture_error) =
+            repo_status(capture_of(&r.main), allowed || declined);
         RepoRow {
             main: r.main.clone(),
             name: r.name.clone(),
@@ -549,6 +675,7 @@ pub fn repo_rows(
             declined,
             size: format_mib(r.bytes),
             capture,
+            capture_state,
             tone,
             capture_error,
             worktrees: r
@@ -557,6 +684,7 @@ pub fn repo_rows(
                 .map(|w| WorktreeRow {
                     root: w.root.clone(),
                     size: format_mib(w.bytes),
+                    bytes: w.bytes,
                     missing: !w.exists,
                 })
                 .collect(),
@@ -566,7 +694,8 @@ pub fn repo_rows(
         .iter()
         .filter(|p| !repos.iter().any(|r| r.key == p.key))
         .map(|p| {
-            let (capture, tone, capture_error) = repo_status(capture_of(&p.main), false);
+            let (capture, capture_state, tone, capture_error) =
+                repo_status(capture_of(&p.main), false);
             RepoRow {
                 main: p.main.clone(),
                 name: p.name.clone(),
@@ -575,6 +704,7 @@ pub fn repo_rows(
                 declined: false,
                 size: format_mib(0),
                 capture,
+                capture_state,
                 tone,
                 capture_error,
                 worktrees: Vec::new(),
@@ -594,7 +724,15 @@ pub struct SetupSettings {
     notes: Vec<String>,
     harness_notes: BTreeMap<String, Vec<String>>,
     purge_ask: Option<String>,
+    /// Harness id awaiting disconnect confirmation, if any.
+    disconnect_ask: Option<String>,
     removed_cleanup_errors: u32,
+    /// Repo main roots whose worktree disclosure is open (collapsed by
+    /// default for every repo; keyed by root so repos stay independent).
+    worktrees_expanded: BTreeSet<String>,
+    /// Capture-status categories collapsed in the Repos list. Failed,
+    /// Partial, and Capturing start expanded; Other starts collapsed.
+    collapsed_repo_categories: BTreeSet<RepoCategory>,
 }
 
 #[derive(Debug, Clone)]
@@ -616,7 +754,10 @@ impl Default for SetupSettings {
             notes: Vec::new(),
             harness_notes: BTreeMap::new(),
             purge_ask: None,
+            disconnect_ask: None,
             removed_cleanup_errors: 0,
+            worktrees_expanded: BTreeSet::new(),
+            collapsed_repo_categories: [RepoCategory::Other].into_iter().collect(),
         }
     }
 }
@@ -784,6 +925,53 @@ impl SetupSettings {
     /// The root awaiting its second step, if any.
     pub fn purge_asked(&self) -> Option<&str> {
         self.purge_ask.as_deref()
+    }
+
+    /// Whether `main`'s worktree disclosure is open (collapsed by default).
+    pub fn worktrees_expanded(&self, main: &str) -> bool {
+        self.worktrees_expanded.contains(main)
+    }
+
+    /// Flips one repo's worktree disclosure without affecting any other repo.
+    pub fn toggle_worktrees(&mut self, main: &str) {
+        if !self.worktrees_expanded.remove(main) {
+            self.worktrees_expanded.insert(main.to_string());
+        }
+    }
+
+    /// Whether a repo status category strip is expanded. Failed, Partial,
+    /// and Capturing start expanded; Other starts collapsed.
+    pub fn repo_category_expanded(&self, category: RepoCategory) -> bool {
+        !self.collapsed_repo_categories.contains(&category)
+    }
+
+    /// Flips one category strip without affecting the others.
+    pub fn toggle_repo_category(&mut self, category: RepoCategory) {
+        if !self.collapsed_repo_categories.remove(&category) {
+            self.collapsed_repo_categories.insert(category);
+        }
+    }
+
+    pub fn ask_disconnect(&mut self, harness: &str) {
+        self.disconnect_ask = Some(harness.to_string());
+    }
+
+    pub fn cancel_disconnect(&mut self) {
+        self.disconnect_ask = None;
+    }
+
+    /// The harness id awaiting its second step, if any.
+    pub fn disconnect_asked(&self) -> Option<&str> {
+        self.disconnect_ask.as_deref()
+    }
+
+    /// Second step. True only when `harness` was asked first.
+    pub fn confirm_disconnect(&mut self, harness: &str) -> bool {
+        if self.disconnect_ask.as_deref() == Some(harness) {
+            self.disconnect_ask = None;
+            return true;
+        }
+        false
     }
 
     /// Second step. True only when `root` was asked first.

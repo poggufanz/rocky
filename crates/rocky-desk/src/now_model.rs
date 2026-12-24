@@ -1,6 +1,7 @@
 //! Active timeline fetch scheduling and shared tool-label and path helpers for the desk.
 use std::collections::{BTreeMap, BTreeSet};
 
+use rocky_proto::cards::{PromptOrigin, parse_prompt_envelope};
 use rocky_proto::pipe::{
     AgentKey, AgentStatus, ServerMsg, Status, StatusOp, TimelineEntry, TimelineKind,
 };
@@ -22,7 +23,15 @@ pub(crate) struct LiveDetail {
     pub summary: ActivitySummary,
     pub harness: Option<String>,
     pub grace: Option<GraceState>,
-    pub prompt: String,
+    /// Wrapper-stripped prompt body, task body, origin, and removed wrappers,
+    /// mirroring `DetailView` for the collapsible "What was asked" section.
+    pub prompt_clean: String,
+    pub prompt_task: String,
+    pub prompt_origin: PromptOrigin,
+    pub prompt_wrappers: Vec<String>,
+    pub prompt_raw: String,
+    pub prompt_expanded: bool,
+    pub wrappers_expanded: bool,
     pub status_note: Option<String>,
     pub steps: Option<Vec<(u64, String)>>,
 }
@@ -55,6 +64,8 @@ fn live_detail(
     timeline: Option<&[TimelineEntry]>,
     lang: UiLang,
     grace: Option<GraceState>,
+    prompt_expanded: bool,
+    wrappers_expanded: bool,
 ) -> LiveDetail {
     let prompt = agent.prompt.as_ref().map_or("", |p| p.text.as_str());
     let steps = timeline.map(|entries| {
@@ -77,11 +88,31 @@ fn live_detail(
         steps.reverse();
         steps
     });
+    let display_prompt = prompt_display(prompt, lang).0;
+    let parsed = parse_prompt_envelope(prompt);
+    let prompt_clean = if parsed.clean_body.trim().is_empty() {
+        display_prompt.clone()
+    } else if matches!(parsed.origin, PromptOrigin::SlashCommand { .. }) {
+        sanitize_single_line(&parsed.clean_body).trim().to_string()
+    } else {
+        parsed.clean_body.clone()
+    };
+    let prompt_task = if parsed.task_body.trim().is_empty() {
+        prompt_clean.clone()
+    } else {
+        parsed.task_body.clone()
+    };
     LiveDetail {
         summary: ActivitySummary::agent(agent, lang),
         harness: agent.harness.clone(),
         grace,
-        prompt: prompt_display(prompt, lang).0,
+        prompt_clean,
+        prompt_task,
+        prompt_origin: parsed.origin,
+        prompt_wrappers: parsed.stripped_wrappers,
+        prompt_raw: prompt.to_string(),
+        prompt_expanded,
+        wrappers_expanded,
         status_note: agent
             .summary
             .as_deref()
@@ -173,6 +204,10 @@ pub(crate) struct LiveSelection {
     project: ProjectId,
     key: AgentKey,
     grace: Option<SelectedGrace>,
+    /// "What was asked" disclosure state for the live inspector (collapsed
+    /// by default, mirroring saved-card detail).
+    prompt_expanded: bool,
+    wrappers_expanded: bool,
 }
 
 struct SelectedGrace {
@@ -196,7 +231,22 @@ impl LiveSelection {
             project,
             key,
             grace: None,
+            prompt_expanded: false,
+            wrappers_expanded: false,
         }
+    }
+
+    /// Flips the full-prompt disclosure for this live selection.
+    pub(crate) fn toggle_prompt(&mut self) {
+        self.prompt_expanded = !self.prompt_expanded;
+        if !self.prompt_expanded {
+            self.wrappers_expanded = false;
+        }
+    }
+
+    /// Flips the wrapper-context disclosure for this live selection.
+    pub(crate) fn toggle_wrappers(&mut self) {
+        self.wrappers_expanded = !self.wrappers_expanded;
     }
 
     /// Pin the selected turn before the model changes, and accept replies while it is current.
@@ -309,7 +359,14 @@ impl LiveSelection {
             Some(grace) => (grace.timeline.as_deref(), Some(grace.entry.state)),
             None => (model.timeline(&self.key), None),
         };
-        Some(live_detail(agent, timeline, lang, grace))
+        Some(live_detail(
+            agent,
+            timeline,
+            lang,
+            grace,
+            self.prompt_expanded,
+            self.wrappers_expanded,
+        ))
     }
 }
 

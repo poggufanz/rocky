@@ -30,7 +30,7 @@ use crate::now_model::LiveDetail;
 use crate::onboarding_view::{OnboardingMode, autostart_banner_hidden, show_upgrade_banner};
 use crate::settings_view::{View, show_autostart_banner};
 use crate::setup_lines::setup_status_summary;
-use crate::setup_settings::unassigned_connection_notices;
+use crate::setup_settings::{repo_banner_digest, unassigned_connection_notices};
 use crate::theme_pref::ThemePreference;
 #[cfg(test)]
 use crate::ui::atlas::LegendTestHooks;
@@ -46,11 +46,12 @@ use crate::ui::cards_view::{ActivityNavigation, OnCardAction};
 use crate::ui::harness_modal::HarnessModal;
 use crate::ui::inbox_dock::{OnInboxAction, inbox_dock, risky_inspector_banner, triage_inspector};
 use crate::ui::inspector::{
-    INSPECTOR_SLOT_WIDTH, Selection, inspector, inspector_column, inspector_hint, live_body,
+    INSPECTOR_SLOT_WIDTH, Selection, inspector, inspector_column_with_hint, inspector_hint,
+    live_body,
 };
 use crate::ui::knowledge_view::{
     knowledge_canvas, knowledge_controls, knowledge_controls_fit_subbar, knowledge_inspector_body,
-    knowledge_sidebar,
+    knowledge_inspector_empty_hint, knowledge_sidebar,
 };
 use crate::ui::modal::{card_modal, modal_title};
 use crate::ui::motion;
@@ -654,6 +655,7 @@ impl Render for DeskView {
                 theme,
                 lang,
                 self.help_shortcuts_open,
+                &self.modal_focus,
                 cx,
                 Self::on_help_action,
             ));
@@ -704,6 +706,7 @@ impl DeskView {
         let subviews = DeskSubviews::new(
             desk,
             self.search_focus.clone(),
+            self.rail_scroll.clone(),
             self.sidebar_scroll.clone(),
             cx,
         );
@@ -747,21 +750,30 @@ impl DeskView {
     }
 
     fn activity_banner_signature(&self) -> u64 {
-        let conn = self.ctl.model.conn() as u64;
-        let connecting = u64::from(self.ctl.state.is_connecting());
-        let upgrade = u64::from(self.upgrade_banner_visible());
-        let autostart = u64::from(
-            !autostart_banner_hidden(self.ctl.view, self.onboarding.answered())
-                && show_autostart_banner(self.ctl.tray_start, self.ctl.model.settings()),
+        // FNV-1a over the banner header state plus a digest of everything the
+        // repo banners draw (identities, in-flight button, errors), so any
+        // banner change, resize, appearing or vanishing invalidates the feed.
+        let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+        let mix = |hash: &mut u64, value: u64| {
+            *hash ^= value;
+            *hash = hash.wrapping_mul(0x100_0000_01b3);
+        };
+        mix(&mut hash, self.ctl.model.conn() as u64);
+        mix(&mut hash, u64::from(self.ctl.state.is_connecting()));
+        mix(&mut hash, u64::from(self.upgrade_banner_visible()));
+        mix(
+            &mut hash,
+            u64::from(
+                !autostart_banner_hidden(self.ctl.view, self.onboarding.answered())
+                    && show_autostart_banner(self.ctl.tray_start, self.ctl.model.settings()),
+            ),
         );
-        let autostart_fail = u64::from(self.ctl.autostart_failed);
-        let repos = self.setup.pending().len() as u64;
-        (conn << 16)
-            | (connecting << 12)
-            | (upgrade << 11)
-            | (autostart << 10)
-            | (autostart_fail << 8)
-            | repos
+        mix(&mut hash, u64::from(self.ctl.autostart_failed));
+        mix(
+            &mut hash,
+            repo_banner_digest(self.setup.pending(), &self.requests, &self.setup),
+        );
+        hash
     }
 
     fn upgrade_banner(&self, cx: &mut Context<Self>) -> Option<gpui::Stateful<Div>> {
@@ -822,7 +834,10 @@ impl DeskView {
 
     pub(super) fn render_activity_banners(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let mut stack = div().flex().flex_col().gap_3().w_full();
-        if let Some(conn_banner) = self.conn_banner(cx) {
+        let inbox_owns_disconnected = self.attention.focus_mode()
+            && self.ctl.model.conn().is_inactive()
+            && self.attention.snapshot_revision().is_none();
+        if !inbox_owns_disconnected && let Some(conn_banner) = self.conn_banner(cx) {
             stack = stack.child(conn_banner);
         }
         if let Some(upgrade_banner) = self.upgrade_banner(cx) {
@@ -845,6 +860,7 @@ impl DeskView {
             self.theme_mode.palette(),
             self.ctl.ui_lang,
             &self.attention,
+            self.ctl.model.conn(),
             canvas_width,
             now_ms,
             cx,
@@ -1003,6 +1019,7 @@ impl DeskView {
             connections,
             connections_open: self.is_harness_modal_open(),
             help_open: self.help_popover_visible(width),
+            show_theme_toggle: !caption_mode.has_custom_caption(),
             keyboard_nav: self.keyboard_nav,
             motion_live,
         };
@@ -1301,7 +1318,7 @@ impl DeskView {
             self.keyboard_nav = true;
         }
         if key == "tab" {
-            let modal_open = self.is_modal_open_at_width(width);
+            let modal_open = self.is_modal_open_at_width(width) || self.help_popover_visible(width);
             let mut sidebar_moved = false;
             self.handle_tab_navigation(width, modal_open, |this, step| match step {
                 TabStep::Modal => {
@@ -1334,6 +1351,13 @@ impl DeskView {
                         {
                             sidebar_moved = true;
                         }
+                    }
+                    if let Some(rail_nav) = this
+                        .subviews
+                        .as_ref()
+                        .and_then(|s| s.rail_nav.borrow().clone())
+                    {
+                        rail_nav.reveal_focused(&this.rail_scroll, window);
                     }
                     if let Some(timeline) = nav.timeline.as_ref() {
                         timeline.reveal_focused(&this.timeline_scroll, window);
@@ -1379,6 +1403,32 @@ impl DeskView {
             }
         }
 
+        if key == "escape" && !ev.is_held {
+            let mut cancelled_confirm = false;
+            if self.setup.disconnect_asked().is_some() {
+                self.setup.cancel_disconnect();
+                cancelled_confirm = true;
+            } else if self.setup.purge_asked().is_some() {
+                self.setup.cancel_purge();
+                cancelled_confirm = true;
+            } else if matches!(
+                self.setup.remove,
+                crate::setup_settings::RemoveFlow::Confirm
+            ) {
+                self.setup.cancel_remove();
+                cancelled_confirm = true;
+            } else if self.attention.retire_asked().is_some() {
+                self.attention.cancel_retire_ask();
+                self.detail_revision = self.detail_revision.wrapping_add(1);
+                cancelled_confirm = true;
+            }
+            if cancelled_confirm {
+                self.keyboard_nav = true;
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+        }
         if self.active_tab() == Tab::Settings && self.settings_field_focused(window) {
             if key == "escape" && !ev.is_held {
                 self.root_focus.focus(window);
@@ -1450,6 +1500,11 @@ impl DeskView {
                 self.help_popover_open = false;
                 self.help_shortcuts_open = false;
                 self.help_closing_click = false;
+                if let Some(prev) = self.return_focus.take() {
+                    prev.focus(window);
+                } else {
+                    self.root_focus.focus(window);
+                }
                 cx.notify();
             }
             Some(WorkspaceKeyAction::CloseLegend) => {
@@ -1594,6 +1649,7 @@ impl DeskView {
                 theme,
                 lang,
                 &self.knowledge,
+                self.ctl.model.conn(),
                 !controls_in_subbar,
                 &self.knowledge_search_focus,
                 &self.knowledge_list_scroll,
@@ -1711,6 +1767,8 @@ impl DeskView {
                 .child(page.flex_none().max_w(max_width));
             if tab == Tab::Flow {
                 scroller = scroller.track_scroll(&self.timeline_scroll);
+            } else if tab == Tab::Settings {
+                scroller = scroller.track_scroll(&self.settings_scroll);
             }
             main_body = scroller.into_any_element();
 
@@ -1831,10 +1889,12 @@ impl DeskView {
                     cx,
                     Self::on_knowledge_action,
                 );
-                inner_shell = inner_shell.child(inspector_column(
+                let hint = knowledge_inspector_empty_hint(theme, lang, self.knowledge.kind());
+                inner_shell = inner_shell.child(inspector_column_with_hint(
                     theme,
                     lang,
                     body,
+                    Some(hint),
                     cx,
                     Self::on_card_action,
                 ));
@@ -1849,6 +1909,17 @@ impl DeskView {
             SHELL_RADIUS,
         ));
         let nav_rail = cached_view(&rail_entity, cached_style_rail());
+        let mut inner_wrap = div()
+            .flex()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .pr(px(SHELL_INSET))
+            .pb(px(SHELL_INSET))
+            .child(inner_shell);
+        if !self.last_caption_mode.has_custom_caption() {
+            inner_wrap = inner_wrap.pt(px(SHELL_INSET));
+        }
         let shell = div()
             .flex()
             .flex_1()
@@ -1857,16 +1928,7 @@ impl DeskView {
             .w_full()
             .bg(rgb(theme.bg_shell))
             .child(nav_rail)
-            .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_h_0()
-                    .min_w_0()
-                    .pr(px(SHELL_INSET))
-                    .pb(px(SHELL_INSET))
-                    .child(inner_shell),
-            );
+            .child(inner_wrap);
         (
             shell.into_any_element(),
             WorkspaceNav {
@@ -1922,7 +1984,7 @@ impl DeskView {
                 theme,
                 SharedString::from("conn-reconnect"),
                 workspace_text(lang, "Reconnect", "Hubungkan ulang").to_string(),
-                kit::Weight::Normal,
+                kit::Weight::Primary,
                 !self.ctl.state.is_connecting(),
                 cx.listener(|this, _, _, cx| this.reconnect(cx)),
             ));
@@ -1960,6 +2022,35 @@ impl DeskView {
             .into_any_element()
         })
         .collect();
+        let active_lang = self
+            .ctl
+            .model
+            .settings()
+            .map(|s| s.lang)
+            .unwrap_or(self.lang_pref);
+        let lang_options: Vec<AnyElement> = [
+            (rocky_proto::settings::Lang::Auto, Msg::LangAuto),
+            (rocky_proto::settings::Lang::En, Msg::LangEn),
+            (rocky_proto::settings::Lang::Id, Msg::LangId),
+        ]
+        .into_iter()
+        .map(|(value, label)| {
+            kit::segment(
+                theme,
+                SharedString::from(format!("lang:{value:?}")),
+                tr(lang, &label),
+                active_lang == value,
+                true,
+                cx.listener(move |this, _, _, cx| this.choose_lang(value, cx)),
+            )
+            .min_w(px(24.0))
+            .min_h(px(24.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .into_any_element()
+        })
+        .collect();
         div()
             .flex()
             .flex_col()
@@ -1973,6 +2064,13 @@ impl DeskView {
                         row_title,
                         Some(row_note.to_string()),
                         Some(kit::segments(theme, options).into_any_element()),
+                    )
+                    .into_any_element(),
+                    kit::row(
+                        theme,
+                        tr(lang, &Msg::Setup(SetupMsg::SettingsLanguage)),
+                        Some(tr(lang, &Msg::Setup(SetupMsg::SettingsLanguageNote))),
+                        Some(kit::segments(theme, lang_options).into_any_element()),
                     )
                     .into_any_element(),
                 ],
@@ -2054,6 +2152,7 @@ impl DeskView {
                 self.attention.is_item_busy(&triage_item.id),
                 self.attention.error(),
                 self.attention.can_retry(),
+                self.attention.retire_single_asked(&triage_item.id),
                 now,
                 true,
                 cx,
@@ -2173,11 +2272,18 @@ impl DeskView {
             .unwrap_or_else(|| {
                 div()
                     .p(px(14.0))
-                    .text_sm()
-                    .text_color(rgb(theme.text_secondary))
-                    .child(knowledge_text(lang, &KnowledgeMsg::InspectorEmptyBody))
+                    .child(knowledge_inspector_empty_hint(
+                        theme,
+                        lang,
+                        self.knowledge.kind(),
+                    ))
                     .into_any_element()
             });
+            let top_inset = if self.last_caption_mode.has_custom_caption() {
+                TITLE_BAR_H
+            } else {
+                0.0
+            };
             return card_modal(
                 theme,
                 lang,
@@ -2185,6 +2291,7 @@ impl DeskView {
                 leading,
                 body,
                 &self.modal_focus,
+                top_inset,
                 cx,
                 Self::close_modal,
             )
@@ -2246,6 +2353,7 @@ impl DeskView {
                 self.attention.is_item_busy(&triage_item.id),
                 self.attention.error(),
                 self.attention.can_retry(),
+                self.attention.retire_single_asked(&triage_item.id),
                 now,
                 false,
                 cx,
@@ -2264,7 +2372,7 @@ impl DeskView {
                         .font_weight(FontWeight::MEDIUM)
                         .child(live.summary.title.clone()),
                 )
-                .child(live_body(theme, lang, &live))
+                .child(live_body(theme, lang, &live, cx, Self::on_card_action))
                 .into_any_element()
         } else if self.card_detail.is_some() {
             let detail_el = card_detail_view(
@@ -2299,6 +2407,11 @@ impl DeskView {
         } else {
             inspector_hint(theme, lang).into_any_element()
         };
+        let top_inset = if self.last_caption_mode.has_custom_caption() {
+            TITLE_BAR_H
+        } else {
+            0.0
+        };
         card_modal(
             theme,
             lang,
@@ -2306,6 +2419,7 @@ impl DeskView {
             leading,
             body,
             &self.modal_focus,
+            top_inset,
             cx,
             Self::close_modal,
         )

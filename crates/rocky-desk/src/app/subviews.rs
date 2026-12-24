@@ -32,7 +32,7 @@ use crate::ui::cards_view::{
 use crate::ui::inspector::{INSPECTOR_SLOT_WIDTH, inspector_column};
 use crate::ui::motion;
 use crate::ui::pulse_bar::{PULSE_BAR_H, pulse_bar};
-use crate::ui::rail::{RAIL_W, rail};
+use crate::ui::rail::{RAIL_W, RailNavigation, rail};
 use crate::ui::sidebar::{SIDEBAR_WIDTH, Sidebar, SidebarNavigation, WorkspaceAction, sidebar};
 use crate::ui::subbar::{SUBBAR_H, activity_controls, subbar};
 use crate::ui::theme::{ThemeMode, enter_frame_chrome};
@@ -127,6 +127,7 @@ pub(super) struct RailKey {
     pub connections: String,
     pub connections_open: bool,
     pub help_open: bool,
+    pub show_theme_toggle: bool,
     pub keyboard_nav: bool,
     pub motion_live: bool,
 }
@@ -134,15 +135,23 @@ pub(super) struct RailKey {
 pub(super) struct RailView {
     desk: WeakEntity<DeskView>,
     key: Option<RailKey>,
+    scroll: ScrollHandle,
+    nav: Rc<RefCell<Option<RailNavigation>>>,
     #[cfg(test)]
     pub(super) renders: usize,
 }
 
 impl RailView {
-    fn new(desk: WeakEntity<DeskView>) -> Self {
+    fn new(
+        desk: WeakEntity<DeskView>,
+        scroll: ScrollHandle,
+        nav: Rc<RefCell<Option<RailNavigation>>>,
+    ) -> Self {
         Self {
             desk,
             key: None,
+            scroll,
+            nav,
             #[cfg(test)]
             renders: 0,
         }
@@ -175,22 +184,28 @@ impl Render for RailView {
             self.renders += 1;
         }
         let Some(key) = self.key.as_ref() else {
-            return div().w(px(RAIL_W)).h_full();
+            return div().w(px(RAIL_W)).h_full().into_any_element();
         };
         let _chrome = enter_frame_chrome(key.keyboard_nav, window);
         let _motion = motion::enter_motion_live(key.motion_live);
-        rail(
+        let (el, nav) = rail(
             key.theme_mode.palette(),
             key.lang,
+            key.theme_mode,
             key.tab,
             key.badge,
             key.inbox_count,
             key.connections.clone(),
             key.connections_open,
             key.help_open,
+            key.show_theme_toggle,
+            &self.scroll,
+            window,
             cx,
             Self::on_workspace_action,
-        )
+        );
+        *self.nav.borrow_mut() = Some(nav);
+        el.into_any_element()
     }
 }
 
@@ -520,9 +535,7 @@ pub(super) struct ActivityFeedView {
     search: SearchInput,
     search_focus: FocusHandle,
     nav: Rc<RefCell<ActivityNavigation>>,
-    last_width_bucket: u32,
-    last_syntax_rev: u64,
-    last_inbox_rev: u64,
+    last_height_marks: FeedHeightMarks,
     #[cfg(test)]
     pub(super) renders: usize,
     #[cfg(test)]
@@ -531,6 +544,21 @@ pub(super) struct ActivityFeedView {
     pub(super) remeasure_splices: usize,
     #[cfg(test)]
     pub(super) last_rendered_item_count: Rc<std::cell::Cell<usize>>,
+}
+
+/// Marks that can change virtualized item heights: width, syntax notes,
+/// inbox content, and the banner signature (which covers repo banner
+/// identities, in-flight buttons, and errors).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct FeedHeightMarks {
+    width_bucket: u32,
+    syntax_rev: u64,
+    inbox_rev: u64,
+    banner_sig: u64,
+}
+
+fn feed_remeasure_needed(next: FeedHeightMarks, last: FeedHeightMarks) -> bool {
+    next != last
 }
 
 impl ActivityFeedView {
@@ -549,9 +577,7 @@ impl ActivityFeedView {
             search: SearchInput::default(),
             search_focus,
             nav,
-            last_width_bucket: 0,
-            last_syntax_rev: 0,
-            last_inbox_rev: 0,
+            last_height_marks: FeedHeightMarks::default(),
             #[cfg(test)]
             renders: 0,
             #[cfg(test)]
@@ -584,9 +610,13 @@ impl ActivityFeedView {
                 || prev.inbox_focus != next.inbox_focus
                 || prev.has_more != next.has_more
         });
-        let remeasure_needed = next.width_bucket != self.last_width_bucket
-            || next.syntax_rev != self.last_syntax_rev
-            || next.inbox_rev != self.last_inbox_rev;
+        let next_marks = FeedHeightMarks {
+            width_bucket: next.width_bucket,
+            syntax_rev: next.syntax_rev,
+            inbox_rev: next.inbox_rev,
+            banner_sig: next.banner_sig,
+        };
+        let remeasure_needed = feed_remeasure_needed(next_marks, self.last_height_marks);
         self.groups = groups;
         self.search = search;
         if structure_changed {
@@ -617,9 +647,7 @@ impl ActivityFeedView {
                 .splice(0..self.items.len(), self.items.len());
             self.list_state.scroll_to(top);
         }
-        self.last_width_bucket = next.width_bucket;
-        self.last_syntax_rev = next.syntax_rev;
-        self.last_inbox_rev = next.inbox_rev;
+        self.last_height_marks = next_marks;
         if changed {
             #[cfg(test)]
             {
@@ -930,6 +958,7 @@ pub(super) struct DeskSubviews {
     pub(super) inspector: Entity<InspectorView>,
     pub(super) activity_list_state: ListState,
     pub(super) activity_nav: Rc<RefCell<ActivityNavigation>>,
+    pub(super) rail_nav: Rc<RefCell<Option<RailNavigation>>>,
     pub(super) sidebar_nav: Rc<RefCell<Option<SidebarNavigation>>>,
 }
 
@@ -937,6 +966,7 @@ impl DeskSubviews {
     pub(super) fn new(
         desk: WeakEntity<DeskView>,
         search_focus: FocusHandle,
+        rail_scroll: ScrollHandle,
         sidebar_scroll: ScrollHandle,
         cx: &mut Context<DeskView>,
     ) -> Self {
@@ -947,10 +977,11 @@ impl DeskSubviews {
             row_focus: Rc::new(RefCell::new(BTreeMap::new())),
             list_state: Some(activity_list_state.clone()),
         }));
+        let rail_nav = Rc::new(RefCell::new(None));
         let sidebar_nav = Rc::new(RefCell::new(None));
         Self {
             title_bar: cx.new(|_| TitleBarView::new(desk.clone())),
-            rail: cx.new(|_| RailView::new(desk.clone())),
+            rail: cx.new(|_| RailView::new(desk.clone(), rail_scroll, Rc::clone(&rail_nav))),
             sidebar: cx
                 .new(|_| SidebarView::new(desk.clone(), sidebar_scroll, Rc::clone(&sidebar_nav))),
             subbar: cx.new(|_| SubbarView::new(desk.clone(), search_focus.clone())),
@@ -966,6 +997,7 @@ impl DeskSubviews {
             inspector: cx.new(|_| InspectorView::new(desk)),
             activity_list_state,
             activity_nav,
+            rail_nav,
             sidebar_nav,
         }
     }
@@ -1171,6 +1203,48 @@ mod tests {
 
     fn offset_pair(off: ListOffset) -> (usize, f32) {
         (off.item_ix, f32::from(off.offset_in_item))
+    }
+
+    #[test]
+    fn banner_signature_change_alone_triggers_remeasure() {
+        let last = FeedHeightMarks {
+            width_bucket: 3,
+            syntax_rev: 7,
+            inbox_rev: 11,
+            banner_sig: 42,
+        };
+        assert!(!feed_remeasure_needed(last, last));
+        // A banner that resizes (error appears, button switches to working)
+        // keeps the same structure but must remeasure so items below do not
+        // clip or overlap.
+        assert!(feed_remeasure_needed(
+            FeedHeightMarks {
+                banner_sig: 43,
+                ..last
+            },
+            last
+        ));
+        assert!(feed_remeasure_needed(
+            FeedHeightMarks {
+                width_bucket: 4,
+                ..last
+            },
+            last
+        ));
+        assert!(feed_remeasure_needed(
+            FeedHeightMarks {
+                syntax_rev: 8,
+                ..last
+            },
+            last
+        ));
+        assert!(feed_remeasure_needed(
+            FeedHeightMarks {
+                inbox_rev: 12,
+                ..last
+            },
+            last
+        ));
     }
 
     fn done_card(index: usize, id: &str) -> FeedItem {

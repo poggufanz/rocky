@@ -24,9 +24,9 @@ use crate::ui::theme::{
 };
 
 /// Delay before showing a tooltip on a cold hover (no tooltip recently visible).
-pub(crate) const TOOLTIP_COLD_DELAY: Duration = Duration::from_millis(260);
+pub(crate) const TOOLTIP_COLD_DELAY: Duration = Duration::from_millis(400);
 /// Fast handoff delay when moving across adjacent controls while warm.
-pub(crate) const TOOLTIP_WARM_DELAY: Duration = Duration::from_millis(35);
+pub(crate) const TOOLTIP_WARM_DELAY: Duration = Duration::from_millis(80);
 /// Grace window after a tooltip was visible during which adjacent hovers stay warm.
 pub(crate) const TOOLTIP_WARM_WINDOW: Duration = Duration::from_millis(280);
 /// Duration of the smooth directional pop-up entrance animation.

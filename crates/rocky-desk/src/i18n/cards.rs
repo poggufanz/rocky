@@ -18,6 +18,7 @@ pub enum CardMsg {
     LoadMore,
     Empty,
     EmptyForProject,
+    Disconnected,
     Loading,
     MetaEdits {
         n: usize,
@@ -201,6 +202,41 @@ pub enum CardMsg {
         events: usize,
         partial_files: bool,
     },
+    /// Label that expands the collapsed "What was asked" prompt summary.
+    ShowFullPrompt {
+        lines: usize,
+    },
+    /// Label that collapses the expanded "What was asked" prompt.
+    HideFullPrompt,
+    /// Button that copies the full prompt to the clipboard.
+    CopyPrompt,
+    /// Button that copies a raw failure signature to the clipboard.
+    CopySignature,
+    /// Secondary disclosure for stripped harness wrappers around a prompt.
+    WrapperContext {
+        n: usize,
+    },
+    /// Origin badge for a prompt sent by a sub-agent of `source`.
+    OriginSubAgent {
+        source: String,
+    },
+    /// Origin badge for a prompt delivered by a system harness `source`.
+    OriginSystem {
+        source: String,
+    },
+    /// Origin badge for a slash-command prompt (the command name as written).
+    OriginSlash {
+        name: String,
+    },
+    /// Inline footer count with its unit word for files.
+    EvidenceFilesUnit {
+        files: usize,
+        partial_files: bool,
+    },
+    /// Inline footer count with its unit word for recorded events.
+    EvidenceEventsUnit {
+        events: usize,
+    },
     /// Numbered diff button label when one file row has multiple diffable edits.
     DiffNumbered {
         n: usize,
@@ -229,6 +265,7 @@ pub fn card_samples() -> Vec<CardMsg> {
         CardMsg::LoadMore,
         CardMsg::Empty,
         CardMsg::EmptyForProject,
+        CardMsg::Disconnected,
         CardMsg::Loading,
         CardMsg::MetaEdits { n: 1 },
         CardMsg::MetaEdits { n: 3 },
@@ -402,6 +439,31 @@ pub fn card_samples() -> Vec<CardMsg> {
             partial_files: true,
         },
         CardMsg::DiffNumbered { n: 2 },
+        CardMsg::ShowFullPrompt { lines: 1 },
+        CardMsg::ShowFullPrompt { lines: 30 },
+        CardMsg::HideFullPrompt,
+        CardMsg::CopyPrompt,
+        CardMsg::CopySignature,
+        CardMsg::WrapperContext { n: 2 },
+        CardMsg::OriginSubAgent {
+            source: "T3 Code".into(),
+        },
+        CardMsg::OriginSystem {
+            source: "Orca".into(),
+        },
+        CardMsg::OriginSlash {
+            name: "/review".into(),
+        },
+        CardMsg::EvidenceFilesUnit {
+            files: 1,
+            partial_files: false,
+        },
+        CardMsg::EvidenceFilesUnit {
+            files: 2,
+            partial_files: true,
+        },
+        CardMsg::EvidenceEventsUnit { events: 1 },
+        CardMsg::EvidenceEventsUnit { events: 20 },
     ]
 }
 
@@ -444,8 +506,11 @@ fn card_en(msg: &CardMsg) -> String {
         CardMsg::SectionDone => "Done".to_string(),
         CardMsg::SearchPlaceholder => "Search file or repo".to_string(),
         CardMsg::LoadMore => "Load more".to_string(),
-        CardMsg::Empty => "No cards yet".to_string(),
+        CardMsg::Empty => "No activity yet. Run a task with a connected agent.".to_string(),
         CardMsg::EmptyForProject => "No finished cards for this project yet.".to_string(),
+        CardMsg::Disconnected => {
+            "Activity can't be checked yet. The local service isn't connected.".to_string()
+        }
         CardMsg::Loading => "Loading\u{2026}".to_string(),
         CardMsg::MetaEdits { n } => format!("{n} {}", plural(*n as u64, "edit", "edits")),
         CardMsg::MetaImportant { n } => format!("{n} important"),
@@ -619,6 +684,34 @@ fn card_en(msg: &CardMsg) -> String {
             )
         }
         CardMsg::DiffNumbered { n } => format!("Diff {n}"),
+        CardMsg::ShowFullPrompt { lines } => format!(
+            "Show full prompt ({lines} {})",
+            plural(*lines as u64, "line", "lines")
+        ),
+        CardMsg::HideFullPrompt => "Hide full prompt".to_string(),
+        CardMsg::CopyPrompt => "Copy".to_string(),
+        CardMsg::CopySignature => "Copy signature".to_string(),
+        CardMsg::WrapperContext { n } => format!("System / wrapper context ({n})"),
+        CardMsg::OriginSubAgent { source } => format!("Via {source} sub-agent"),
+        CardMsg::OriginSystem { source } => format!("Via {source}"),
+        CardMsg::OriginSlash { name } => name.clone(),
+        CardMsg::EvidenceFilesUnit {
+            files,
+            partial_files,
+        } => {
+            let unit = plural(*files as u64, "file", "files");
+            if *partial_files {
+                format!("{files} {unit} shown")
+            } else {
+                format!("{files} {unit}")
+            }
+        }
+        CardMsg::EvidenceEventsUnit { events } => {
+            format!(
+                "{events} {}",
+                plural(*events as u64, "event", "events")
+            )
+        }
     }
 }
 
@@ -627,8 +720,13 @@ fn card_id(msg: &CardMsg) -> String {
         CardMsg::SectionDone => "Selesai".to_string(),
         CardMsg::SearchPlaceholder => "Cari file atau repo".to_string(),
         CardMsg::LoadMore => "Muat lagi".to_string(),
-        CardMsg::Empty => "Belum ada kartu".to_string(),
+        CardMsg::Empty => {
+            "Belum ada aktivitas. Jalankan tugas dengan agen yang sudah terhubung.".to_string()
+        }
         CardMsg::EmptyForProject => "Belum ada kartu selesai di proyek ini.".to_string(),
+        CardMsg::Disconnected => {
+            "Aktivitas belum bisa diperiksa. Layanan lokal belum terhubung.".to_string()
+        }
         CardMsg::Loading => "Memuat\u{2026}".to_string(),
         CardMsg::MetaEdits { n } => format!("{n} edit"),
         CardMsg::MetaImportant { n } => format!("{n} penting"),
@@ -787,6 +885,27 @@ fn card_id(msg: &CardMsg) -> String {
             format!("{file_part} \u{00b7} {events} kejadian terekam")
         }
         CardMsg::DiffNumbered { n } => format!("Diff {n}"),
+        CardMsg::ShowFullPrompt { lines } => {
+            format!("Tampilkan prompt penuh ({lines} baris)")
+        }
+        CardMsg::HideFullPrompt => "Sembunyikan prompt penuh".to_string(),
+        CardMsg::CopyPrompt => "Salin".to_string(),
+        CardMsg::CopySignature => "Salin tanda tangan".to_string(),
+        CardMsg::WrapperContext { n } => format!("Konteks sistem / wrapper ({n})"),
+        CardMsg::OriginSubAgent { source } => format!("Via sub-agen {source}"),
+        CardMsg::OriginSystem { source } => format!("Lewat {source}"),
+        CardMsg::OriginSlash { name } => name.clone(),
+        CardMsg::EvidenceFilesUnit {
+            files,
+            partial_files,
+        } => {
+            if *partial_files {
+                format!("{files} berkas ditampilkan")
+            } else {
+                format!("{files} berkas")
+            }
+        }
+        CardMsg::EvidenceEventsUnit { events } => format!("{events} kejadian"),
     }
 }
 

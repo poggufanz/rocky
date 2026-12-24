@@ -141,6 +141,7 @@ pub struct ThemePalette {
     pub bg_sidebar: u32,
     pub bg_surface: u32,
     pub bg_surface_hover: u32,
+    pub bg_surface_active: u32,
     pub bg_selected: u32,
     pub bg_elevated: u32,
     /// Dedicated elevated tooltip surface (no jarring inverted contrast block).
@@ -189,7 +190,13 @@ pub struct ThemePalette {
     /// Non-text brand mark color (active rail bar, shared-hotspot border, syntax-note book icon).
     pub brand: u32,
     pub cta_bg: u32,
+    pub cta_bg_hover: u32,
+    pub cta_bg_active: u32,
     pub cta_fg: u32,
+    pub danger_confirm_bg: u32,
+    pub danger_confirm_bg_hover: u32,
+    pub danger_confirm_bg_active: u32,
+    pub danger_confirm_fg: u32,
     pub status_running: StatusColors,
     pub status_attention: StatusColors,
     pub status_done: StatusColors,
@@ -208,6 +215,7 @@ impl ThemePalette {
             bg_sidebar: 0x0D0F14,
             bg_surface: 0x141821,
             bg_surface_hover: 0x1A1F2A,
+            bg_surface_active: 0x242C3A,
             bg_selected: 0x212836,
             bg_elevated: 0x11141C,
             bg_tooltip: 0x1B212E,
@@ -224,8 +232,8 @@ impl ThemePalette {
             border_strong: 0x2C3341,
             border_control: 0x606F85,
             border_danger: 0xF55A75,
-            focus_border: rgba_const(244, 247, 251, 0.78),
-            focus_ring_color: rgba_const(244, 247, 251, 0.45),
+            focus_border: rgba_const(143, 187, 255, 1.0),
+            focus_ring_color: rgba_const(143, 187, 255, 0.35),
             banner_attention_bg: rgba_const(245, 208, 107, 0.09),
             banner_attention_border: rgba_const(245, 208, 107, 0.28),
             banner_danger_bg: rgba_const(245, 90, 117, 0.10),
@@ -235,8 +243,14 @@ impl ThemePalette {
             text_muted: 0x647489,
             accent: 0xF4F7FB,
             brand: 0xC55524,
-            cta_bg: 0xB84B1D,
-            cta_fg: 0xFFFFFF,
+            cta_bg: 0xFF9465,
+            cta_bg_hover: 0xFFA67F,
+            cta_bg_active: 0xF07D50,
+            cta_fg: 0x231307,
+            danger_confirm_bg: 0xFA8FA3,
+            danger_confirm_bg_hover: 0xFFACB9,
+            danger_confirm_bg_active: 0xE67E90,
+            danger_confirm_fg: 0x2B0D16,
             status_running: StatusColors {
                 bg: 0x1A1F2A,
                 fg: 0xFDBA8C,
@@ -271,6 +285,7 @@ impl ThemePalette {
             bg_sidebar: 0xFFFFFF,
             bg_surface: 0xF8FAFD,
             bg_surface_hover: 0xF1F5FA,
+            bg_surface_active: 0xE5EBF3,
             bg_selected: 0xEEF3F9,
             bg_elevated: 0xF8FAFD,
             bg_tooltip: 0xFFFFFF,
@@ -287,8 +302,8 @@ impl ThemePalette {
             border_strong: 0xCBD5E1,
             border_control: 0x76869A,
             border_danger: 0xC01537,
-            focus_border: rgba_const(10, 37, 64, 0.82),
-            focus_ring_color: rgba_const(10, 37, 64, 0.45),
+            focus_border: rgba_const(23, 95, 193, 1.0),
+            focus_ring_color: rgba_const(23, 95, 193, 0.32),
             banner_attention_bg: rgba_const(138, 97, 0, 0.07),
             banner_attention_border: rgba_const(138, 97, 0, 0.26),
             banner_danger_bg: rgba_const(192, 21, 55, 0.07),
@@ -298,8 +313,14 @@ impl ThemePalette {
             text_muted: 0x7F8B9B,
             accent: 0x0A2540,
             brand: 0xC55524,
-            cta_bg: 0x0A2540,
+            cta_bg: 0xA5370C,
+            cta_bg_hover: 0x922F09,
+            cta_bg_active: 0x7F2708,
             cta_fg: 0xFFFFFF,
+            danger_confirm_bg: 0xAF1E35,
+            danger_confirm_bg_hover: 0x98182E,
+            danger_confirm_bg_active: 0x811327,
+            danger_confirm_fg: 0xFFFFFF,
             status_running: StatusColors {
                 bg: 0xF1F5FA,
                 fg: 0xA64B0C,
@@ -436,10 +457,8 @@ impl ThemePalette {
         }
     }
 
-    /// Antialiased outer focus ring that stays visible on both selected and unselected items.
-    ///
-    /// Uses a non-zero `blur_radius` so GPUI 0.2.2's Direct3D11 Gaussian shadow shader
-    /// never divides by zero or clips the outer corners.
+    /// Antialiased outer focus ring helper retained for contrast/shadow tests.
+    #[cfg(test)]
     pub(crate) fn focus_ring(&self) -> gpui::BoxShadow {
         gpui::BoxShadow {
             color: self.focus_ring_color.into(),
@@ -449,34 +468,32 @@ impl ThemePalette {
         }
     }
 
-    /// Applies keyboard-visible focus border and halo; a no-op during pointer interaction.
+    /// Applies keyboard-visible focus border without painting an interior-bleeding
+    /// shadow over transparent button or tab surfaces (preserving >= 4.5:1 text contrast).
     pub(crate) fn focus_style(&self, s: StyleRefinement) -> StyleRefinement {
         if !keyboard_focus_visible() {
             return s;
         }
-        s.border_color(self.focus_border)
-            .shadow(vec![self.focus_ring()])
+        s.border_2().border_color(self.focus_border)
     }
 
-    /// Applies keyboard-visible focus border and halo while preserving existing shadows.
+    /// Applies keyboard-visible focus border while preserving existing shadows.
     pub(crate) fn focus_style_with_shadows(
         &self,
         s: StyleRefinement,
-        mut shadows: Vec<gpui::BoxShadow>,
+        shadows: Vec<gpui::BoxShadow>,
     ) -> StyleRefinement {
         if !keyboard_focus_visible() {
             return s;
         }
-        shadows.push(self.focus_ring());
-        s.border_color(self.focus_border).shadow(shadows)
+        s.border_2().border_color(self.focus_border).shadow(shadows)
     }
 
     /// Applies keyboard-visible focus styling for text inputs (keeps >= 3:1 input border
     /// on pointer focus too so the active input boundary stays WCAG 1.4.11 compliant).
     pub(crate) fn input_focus_style(&self, s: StyleRefinement) -> StyleRefinement {
         if keyboard_focus_visible() {
-            s.border_color(self.focus_border)
-                .shadow(vec![self.focus_ring()])
+            s.border_2().border_color(self.focus_border)
         } else {
             s.border_color(gpui::rgb(self.border_control))
         }
@@ -687,6 +704,11 @@ mod tests {
         for mode in [ThemeMode::Dark, ThemeMode::Light] {
             let t = mode.palette();
             assert_contrast(t.cta_fg, t.cta_bg, 4.5);
+            assert_contrast(t.cta_fg, t.cta_bg_hover, 4.5);
+            assert_contrast(t.cta_fg, t.cta_bg_active, 4.5);
+            assert_contrast(t.danger_confirm_fg, t.danger_confirm_bg, 4.5);
+            assert_contrast(t.danger_confirm_fg, t.danger_confirm_bg_hover, 4.5);
+            assert_contrast(t.danger_confirm_fg, t.danger_confirm_bg_active, 4.5);
             for bg in [t.bg_shell, t.bg_canvas, t.bg_surface] {
                 assert_contrast(t.brand, bg, 3.0);
             }
@@ -772,7 +794,10 @@ mod tests {
             let _guard = enter_frame_chrome_values(true, px(1.0));
             let s = theme.focus_style(StyleRefinement::default());
             assert_eq!(s.border_color, Some(theme.focus_border.into()));
-            assert_eq!(s.box_shadow.as_deref(), Some(&[theme.focus_ring()][..]));
+            assert!(
+                s.box_shadow.is_none(),
+                "focus_style must not paint an interior-bleeding box shadow over transparent controls"
+            );
         }
     }
 

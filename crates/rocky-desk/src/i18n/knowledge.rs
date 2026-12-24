@@ -6,7 +6,7 @@
 
 use rocky_proto::knowledge::{KnowledgeAction, KnowledgeKind, KnowledgeStatusFilter};
 
-use super::UiLang;
+use super::{UiLang, plural};
 
 /// One user-visible Knowledge Explorer or v11 Settings string, rendered through [`knowledge_text`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,7 +31,9 @@ pub enum KnowledgeMsg {
     EmptySearchBody,
     NotConnected,
     TimedOut,
-    Failed { reason: String },
+    Failed {
+        reason: String,
+    },
     Retry,
     Dismiss,
 
@@ -56,6 +58,30 @@ pub enum KnowledgeMsg {
     ActionLabel(KnowledgeAction),
     ActionWorking,
 
+    // Attempt History (structured attempt group)
+    AttemptExcerpt {
+        count: u32,
+        outcome: String,
+        cmd: String,
+    },
+    AttemptRange {
+        count: u32,
+        span: String,
+        last: String,
+    },
+    AttemptEarlier {
+        n: u32,
+    },
+    ShowAttempts {
+        n: u32,
+    },
+    HideAttempts,
+    CopyCommand,
+    RawSignature,
+    ChangeObserved,
+    ChangeTestimony,
+    ChangesUnknown,
+
     // Settings: Interactive Syntax Packs
     PacksSectionTitle,
     PacksSectionNote,
@@ -64,8 +90,15 @@ pub enum KnowledgeMsg {
     PacksInstall,
     PacksRemove,
     PacksInstalledBadge,
-    PacksConceptsCount { n: u32 },
+    PacksConceptsCount {
+        n: u32,
+    },
     PacksWorking,
+    /// `name` is a pack name and never translated.
+    PacksRemoveAsk {
+        name: String,
+    },
+    PacksRemoveConfirm,
 
     // Settings: AI & Decision Engine
     AiSectionTitle,
@@ -77,12 +110,14 @@ pub enum KnowledgeMsg {
     AiOllamaExposure,
     AiExposureSanitized,
     AiExposureRaw,
+    AiExposureNote,
     ByokHeading,
     ByokProvider,
     ByokProviderNone,
     ByokProviderOpenAi,
     ByokProviderAnthropic,
     ByokProviderOpenRouter,
+    ByokNote,
     ByokEndpoint,
     ByokEndpointPlaceholder,
     ByokModel,
@@ -94,6 +129,7 @@ pub enum KnowledgeMsg {
     DecisionHeuristic,
     DecisionLocal,
     DecisionJev,
+    DecisionNote,
     JevProvider,
     JevProviderTypeSafe,
     JevProviderOpenRouter,
@@ -104,8 +140,14 @@ pub enum KnowledgeMsg {
     SecretSaved,
     SecretNotSet,
     SecretEnvOverride,
+    /// `who` is the localized key label and never translated here.
+    SecretClearAsk {
+        who: String,
+    },
+    SecretClearConfirm,
     Save,
     Clear,
+    Cancel,
     Saving,
     ConfigLoading,
 
@@ -175,6 +217,29 @@ pub(super) fn knowledge_samples() -> Vec<KnowledgeMsg> {
         KnowledgeMsg::ActionLabel(KnowledgeAction::Retire),
         KnowledgeMsg::ActionLabel(KnowledgeAction::NotUseful),
         KnowledgeMsg::ActionWorking,
+        KnowledgeMsg::AttemptExcerpt {
+            count: 3,
+            outcome: "no later run".into(),
+            cmd: "npm test".into(),
+        },
+        KnowledgeMsg::AttemptExcerpt {
+            count: 1,
+            outcome: "failed same way".into(),
+            cmd: "npm test".into(),
+        },
+        KnowledgeMsg::AttemptRange {
+            count: 3,
+            span: "4.2s".into(),
+            last: "09:15".into(),
+        },
+        KnowledgeMsg::AttemptEarlier { n: 2 },
+        KnowledgeMsg::ShowAttempts { n: 3 },
+        KnowledgeMsg::HideAttempts,
+        KnowledgeMsg::CopyCommand,
+        KnowledgeMsg::RawSignature,
+        KnowledgeMsg::ChangeObserved,
+        KnowledgeMsg::ChangeTestimony,
+        KnowledgeMsg::ChangesUnknown,
         KnowledgeMsg::PacksSectionTitle,
         KnowledgeMsg::PacksSectionNote,
         KnowledgeMsg::PacksLoading,
@@ -184,6 +249,10 @@ pub(super) fn knowledge_samples() -> Vec<KnowledgeMsg> {
         KnowledgeMsg::PacksInstalledBadge,
         KnowledgeMsg::PacksConceptsCount { n: 12 },
         KnowledgeMsg::PacksWorking,
+        KnowledgeMsg::PacksRemoveAsk {
+            name: "Rust Core".into(),
+        },
+        KnowledgeMsg::PacksRemoveConfirm,
         KnowledgeMsg::AiSectionTitle,
         KnowledgeMsg::AiSectionNote,
         KnowledgeMsg::AiOllamaEnabled,
@@ -193,12 +262,14 @@ pub(super) fn knowledge_samples() -> Vec<KnowledgeMsg> {
         KnowledgeMsg::AiOllamaExposure,
         KnowledgeMsg::AiExposureSanitized,
         KnowledgeMsg::AiExposureRaw,
+        KnowledgeMsg::AiExposureNote,
         KnowledgeMsg::ByokHeading,
         KnowledgeMsg::ByokProvider,
         KnowledgeMsg::ByokProviderNone,
         KnowledgeMsg::ByokProviderOpenAi,
         KnowledgeMsg::ByokProviderAnthropic,
         KnowledgeMsg::ByokProviderOpenRouter,
+        KnowledgeMsg::ByokNote,
         KnowledgeMsg::ByokEndpoint,
         KnowledgeMsg::ByokEndpointPlaceholder,
         KnowledgeMsg::ByokModel,
@@ -210,6 +281,7 @@ pub(super) fn knowledge_samples() -> Vec<KnowledgeMsg> {
         KnowledgeMsg::DecisionHeuristic,
         KnowledgeMsg::DecisionLocal,
         KnowledgeMsg::DecisionJev,
+        KnowledgeMsg::DecisionNote,
         KnowledgeMsg::JevProvider,
         KnowledgeMsg::JevProviderTypeSafe,
         KnowledgeMsg::JevProviderOpenRouter,
@@ -220,8 +292,13 @@ pub(super) fn knowledge_samples() -> Vec<KnowledgeMsg> {
         KnowledgeMsg::SecretSaved,
         KnowledgeMsg::SecretNotSet,
         KnowledgeMsg::SecretEnvOverride,
+        KnowledgeMsg::SecretClearAsk {
+            who: "BYOK API key".into(),
+        },
+        KnowledgeMsg::SecretClearConfirm,
         KnowledgeMsg::Save,
         KnowledgeMsg::Clear,
+        KnowledgeMsg::Cancel,
         KnowledgeMsg::Saving,
         KnowledgeMsg::ConfigLoading,
         KnowledgeMsg::WatchCheckSectionTitle,
@@ -305,6 +382,29 @@ pub fn knowledge_en(m: &KnowledgeMsg) -> String {
         KnowledgeMsg::ActionLabel(KnowledgeAction::Retire) => "Retire".to_string(),
         KnowledgeMsg::ActionLabel(KnowledgeAction::NotUseful) => "Not useful".to_string(),
         KnowledgeMsg::ActionWorking => "Working…".to_string(),
+        KnowledgeMsg::AttemptExcerpt {
+            count,
+            outcome,
+            cmd,
+        } => format!(
+            "{count} {} \u{00b7} {outcome} \u{00b7} {cmd}",
+            plural(u64::from(*count), "attempt", "attempts")
+        ),
+        KnowledgeMsg::AttemptRange { count, span, last } => format!(
+            "{count} {} over {span} \u{00b7} last {last}",
+            plural(u64::from(*count), "attempt", "attempts")
+        ),
+        KnowledgeMsg::AttemptEarlier { n } => format!("+{n} earlier"),
+        KnowledgeMsg::ShowAttempts { n } => format!(
+            "Show {n} {}",
+            plural(u64::from(*n), "attempt", "attempts")
+        ),
+        KnowledgeMsg::HideAttempts => "Hide attempts".to_string(),
+        KnowledgeMsg::CopyCommand => "Copy command".to_string(),
+        KnowledgeMsg::RawSignature => "Raw / Signature".to_string(),
+        KnowledgeMsg::ChangeObserved => "observed change".to_string(),
+        KnowledgeMsg::ChangeTestimony => "agent-reported change".to_string(),
+        KnowledgeMsg::ChangesUnknown => "changes unknown".to_string(),
 
         KnowledgeMsg::PacksSectionTitle => "Syntax packs".to_string(),
         KnowledgeMsg::PacksSectionNote => {
@@ -317,6 +417,10 @@ pub fn knowledge_en(m: &KnowledgeMsg) -> String {
         KnowledgeMsg::PacksInstalledBadge => "Installed".to_string(),
         KnowledgeMsg::PacksConceptsCount { n } => format!("{n} concepts"),
         KnowledgeMsg::PacksWorking => "Working…".to_string(),
+        KnowledgeMsg::PacksRemoveAsk { name } => {
+            format!("Delete {name}? Its explanations will stop appearing until you install it again.")
+        }
+        KnowledgeMsg::PacksRemoveConfirm => "Delete pack".to_string(),
 
         KnowledgeMsg::AiSectionTitle => "AI & Decision Engine".to_string(),
         KnowledgeMsg::AiSectionNote => {
@@ -331,12 +435,20 @@ pub fn knowledge_en(m: &KnowledgeMsg) -> String {
         KnowledgeMsg::AiOllamaExposure => "Data exposure".to_string(),
         KnowledgeMsg::AiExposureSanitized => "Sanitized".to_string(),
         KnowledgeMsg::AiExposureRaw => "Raw".to_string(),
+        KnowledgeMsg::AiExposureNote => {
+            "Sanitized shares only distilled context with Ollama. Raw shares more of the prompt, which can help answers but sends more detail."
+                .to_string()
+        }
         KnowledgeMsg::ByokHeading => "BYOK cloud provider".to_string(),
         KnowledgeMsg::ByokProvider => "Provider".to_string(),
         KnowledgeMsg::ByokProviderNone => "None".to_string(),
         KnowledgeMsg::ByokProviderOpenAi => "OpenAI".to_string(),
         KnowledgeMsg::ByokProviderAnthropic => "Anthropic".to_string(),
         KnowledgeMsg::ByokProviderOpenRouter => "OpenRouter".to_string(),
+        KnowledgeMsg::ByokNote => {
+            "Bring your own key from a cloud provider. The key is write-only: Rocky saves it and never shows it again."
+                .to_string()
+        }
         KnowledgeMsg::ByokEndpoint => "Endpoint URL".to_string(),
         KnowledgeMsg::ByokEndpointPlaceholder => "https://api.openai.com/v1".to_string(),
         KnowledgeMsg::ByokModel => "Cloud model".to_string(),
@@ -348,6 +460,10 @@ pub fn knowledge_en(m: &KnowledgeMsg) -> String {
         KnowledgeMsg::DecisionHeuristic => "Heuristic".to_string(),
         KnowledgeMsg::DecisionLocal => "Local".to_string(),
         KnowledgeMsg::DecisionJev => "Jev".to_string(),
+        KnowledgeMsg::DecisionNote => {
+            "Heuristic decides fully on this device. Local uses Ollama. Jev sends the decision to a service with your TypeSafe or OpenRouter key."
+                .to_string()
+        }
         KnowledgeMsg::JevProvider => "Jev provider".to_string(),
         KnowledgeMsg::JevProviderTypeSafe => "TypeSafe".to_string(),
         KnowledgeMsg::JevProviderOpenRouter => "OpenRouter".to_string(),
@@ -358,8 +474,13 @@ pub fn knowledge_en(m: &KnowledgeMsg) -> String {
         KnowledgeMsg::SecretSaved => "Saved".to_string(),
         KnowledgeMsg::SecretNotSet => "Not set".to_string(),
         KnowledgeMsg::SecretEnvOverride => "Env override".to_string(),
+        KnowledgeMsg::SecretClearAsk { who } => {
+            format!("Delete the saved {who}? Rocky will stop using it until you save a new one.")
+        }
+        KnowledgeMsg::SecretClearConfirm => "Delete key".to_string(),
         KnowledgeMsg::Save => "Save".to_string(),
         KnowledgeMsg::Clear => "Clear".to_string(),
+        KnowledgeMsg::Cancel => "Cancel".to_string(),
         KnowledgeMsg::Saving => "Saving…".to_string(),
         KnowledgeMsg::ConfigLoading => "Loading configuration…".to_string(),
 
@@ -370,7 +491,7 @@ pub fn knowledge_en(m: &KnowledgeMsg) -> String {
         }
         KnowledgeMsg::CheckRegistry => "Check registry".to_string(),
         KnowledgeMsg::CheckRegistryNote => {
-            "Include package registry checks during `rocky check` runs.".to_string()
+            "Include package registry checks during rocky check runs.".to_string()
         }
     }
 }
@@ -379,21 +500,21 @@ pub fn knowledge_id(m: &KnowledgeMsg) -> String {
     match m {
         KnowledgeMsg::CategoryHeading => "Kategori".to_string(),
         KnowledgeMsg::Kind(KnowledgeKind::Rules) => "Aturan".to_string(),
-        KnowledgeMsg::Kind(KnowledgeKind::Invariants) => "Invariants".to_string(),
+        KnowledgeMsg::Kind(KnowledgeKind::Invariants) => "Ketentuan tetap".to_string(),
         KnowledgeMsg::Kind(KnowledgeKind::Attempts) => "Riwayat Percobaan".to_string(),
         KnowledgeMsg::Kind(KnowledgeKind::Memory) => "Memori".to_string(),
         KnowledgeMsg::StatusFilter(KnowledgeStatusFilter::All) => "Semua".to_string(),
         KnowledgeMsg::StatusFilter(KnowledgeStatusFilter::Active) => "Aktif".to_string(),
         KnowledgeMsg::StatusFilter(KnowledgeStatusFilter::NeedsReview) => {
-            "Perlu review".to_string()
+            "Perlu ditinjau".to_string()
         }
-        KnowledgeMsg::StatusFilter(KnowledgeStatusFilter::Stale) => "Stale".to_string(),
-        KnowledgeMsg::StatusFilter(KnowledgeStatusFilter::Retired) => "Retired".to_string(),
+        KnowledgeMsg::StatusFilter(KnowledgeStatusFilter::Stale) => "Perlu diperbarui".to_string(),
+        KnowledgeMsg::StatusFilter(KnowledgeStatusFilter::Retired) => "Dinonaktifkan".to_string(),
         KnowledgeMsg::StatusBadge(s) => match s.as_str() {
             "active" => "Aktif".to_string(),
-            "needs_review" => "Perlu review".to_string(),
-            "stale" => "Stale".to_string(),
-            "retired" => "Retired".to_string(),
+            "needs_review" => "Perlu ditinjau".to_string(),
+            "stale" => "Perlu diperbarui".to_string(),
+            "retired" => "Dinonaktifkan".to_string(),
             "passed" => "Lolos".to_string(),
             "failed" => "Gagal".to_string(),
             "t0" => "T0".to_string(),
@@ -444,6 +565,22 @@ pub fn knowledge_id(m: &KnowledgeMsg) -> String {
         KnowledgeMsg::ActionLabel(KnowledgeAction::Retire) => "Pensiunkan".to_string(),
         KnowledgeMsg::ActionLabel(KnowledgeAction::NotUseful) => "Tidak berguna".to_string(),
         KnowledgeMsg::ActionWorking => "Memproses…".to_string(),
+        KnowledgeMsg::AttemptExcerpt {
+            count,
+            outcome,
+            cmd,
+        } => format!("{count} percobaan \u{00b7} {outcome} \u{00b7} {cmd}"),
+        KnowledgeMsg::AttemptRange { count, span, last } => {
+            format!("{count} percobaan dalam {span} \u{00b7} terakhir {last}")
+        }
+        KnowledgeMsg::AttemptEarlier { n } => format!("+{n} lebih lama"),
+        KnowledgeMsg::ShowAttempts { n } => format!("Lihat {n} percobaan"),
+        KnowledgeMsg::HideAttempts => "Sembunyikan percobaan".to_string(),
+        KnowledgeMsg::CopyCommand => "Salin perintah".to_string(),
+        KnowledgeMsg::RawSignature => "Mentah / Signature".to_string(),
+        KnowledgeMsg::ChangeObserved => "perubahan teramati".to_string(),
+        KnowledgeMsg::ChangeTestimony => "perubahan menurut agen".to_string(),
+        KnowledgeMsg::ChangesUnknown => "perubahan tidak diketahui".to_string(),
 
         KnowledgeMsg::PacksSectionTitle => "Paket sintaks".to_string(),
         KnowledgeMsg::PacksSectionNote => {
@@ -456,6 +593,10 @@ pub fn knowledge_id(m: &KnowledgeMsg) -> String {
         KnowledgeMsg::PacksInstalledBadge => "Terpasang".to_string(),
         KnowledgeMsg::PacksConceptsCount { n } => format!("{n} konsep"),
         KnowledgeMsg::PacksWorking => "Memproses…".to_string(),
+        KnowledgeMsg::PacksRemoveAsk { name } => {
+            format!("Hapus {name}? Penjelasannya berhenti muncul sampai Anda memasangnya lagi.")
+        }
+        KnowledgeMsg::PacksRemoveConfirm => "Hapus paket".to_string(),
 
         KnowledgeMsg::AiSectionTitle => "AI & Mesin Keputusan".to_string(),
         KnowledgeMsg::AiSectionNote => {
@@ -470,12 +611,20 @@ pub fn knowledge_id(m: &KnowledgeMsg) -> String {
         KnowledgeMsg::AiOllamaExposure => "Paparan data".to_string(),
         KnowledgeMsg::AiExposureSanitized => "Disanitasi".to_string(),
         KnowledgeMsg::AiExposureRaw => "Mentah".to_string(),
+        KnowledgeMsg::AiExposureNote => {
+            "Disanitasi hanya membagikan konteks yang sudah disaring ke Ollama. Mentah membagikan lebih banyak prompt, yang bisa membantu jawaban tetapi mengirim lebih banyak detail."
+                .to_string()
+        }
         KnowledgeMsg::ByokHeading => "Penyedia cloud BYOK".to_string(),
         KnowledgeMsg::ByokProvider => "Penyedia".to_string(),
         KnowledgeMsg::ByokProviderNone => "Tidak ada".to_string(),
         KnowledgeMsg::ByokProviderOpenAi => "OpenAI".to_string(),
         KnowledgeMsg::ByokProviderAnthropic => "Anthropic".to_string(),
         KnowledgeMsg::ByokProviderOpenRouter => "OpenRouter".to_string(),
+        KnowledgeMsg::ByokNote => {
+            "Bawa kunci Anda sendiri dari penyedia cloud. Kuncinya hanya tulis: Rocky menyimpannya dan tidak pernah menunjukkannya lagi."
+                .to_string()
+        }
         KnowledgeMsg::ByokEndpoint => "URL Endpoint".to_string(),
         KnowledgeMsg::ByokEndpointPlaceholder => "https://api.openai.com/v1".to_string(),
         KnowledgeMsg::ByokModel => "Model cloud".to_string(),
@@ -487,6 +636,10 @@ pub fn knowledge_id(m: &KnowledgeMsg) -> String {
         KnowledgeMsg::DecisionHeuristic => "Heuristik".to_string(),
         KnowledgeMsg::DecisionLocal => "Lokal".to_string(),
         KnowledgeMsg::DecisionJev => "Jev".to_string(),
+        KnowledgeMsg::DecisionNote => {
+            "Heuristik memutuskan sepenuhnya di perangkat ini. Lokal memakai Ollama. Jev mengirim keputusan ke layanan dengan kunci TypeSafe atau OpenRouter Anda."
+                .to_string()
+        }
         KnowledgeMsg::JevProvider => "Penyedia Jev".to_string(),
         KnowledgeMsg::JevProviderTypeSafe => "TypeSafe".to_string(),
         KnowledgeMsg::JevProviderOpenRouter => "OpenRouter".to_string(),
@@ -497,8 +650,13 @@ pub fn knowledge_id(m: &KnowledgeMsg) -> String {
         KnowledgeMsg::SecretSaved => "Tersimpan".to_string(),
         KnowledgeMsg::SecretNotSet => "Belum diatur".to_string(),
         KnowledgeMsg::SecretEnvOverride => "Override env".to_string(),
+        KnowledgeMsg::SecretClearAsk { who } => {
+            format!("Hapus {who} yang tersimpan? Rocky berhenti memakainya sampai Anda menyimpan yang baru.")
+        }
+        KnowledgeMsg::SecretClearConfirm => "Hapus kunci".to_string(),
         KnowledgeMsg::Save => "Simpan".to_string(),
         KnowledgeMsg::Clear => "Hapus".to_string(),
+        KnowledgeMsg::Cancel => "Batal".to_string(),
         KnowledgeMsg::Saving => "Menyimpan…".to_string(),
         KnowledgeMsg::ConfigLoading => "Memuat konfigurasi…".to_string(),
 
@@ -509,7 +667,7 @@ pub fn knowledge_id(m: &KnowledgeMsg) -> String {
         }
         KnowledgeMsg::CheckRegistry => "Periksa registri".to_string(),
         KnowledgeMsg::CheckRegistryNote => {
-            "Sertakan pemeriksaan registri paket saat menjalankan `rocky check`.".to_string()
+            "Sertakan pemeriksaan registri paket saat menjalankan rocky check.".to_string()
         }
     }
 }

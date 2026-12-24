@@ -3,7 +3,10 @@
 use std::collections::HashMap;
 
 use gpui::prelude::*;
-use gpui::{AnyElement, Context, Div, FontWeight, SharedString, Svg, div, px, rgb, svg};
+use gpui::{
+    AnyElement, ClipboardItem, Context, Div, FontWeight, SharedString, Svg, div, px, rgb, svg,
+};
+use rocky_proto::cards::PromptOrigin;
 
 use crate::card_detail_model::{DetailModel, DetailState, DetailView, FooterSummary};
 use crate::cards_model::{ActivitySummary, TooltipLine};
@@ -12,6 +15,7 @@ use crate::i18n::{CardMsg, Msg, UiLang, card_text, tr, workspace_text};
 use crate::now_model::{GraceState, LiveDetail};
 use crate::ui::card_detail::{SectionInset, quote_label_row, related_section, timeline_section};
 use crate::ui::cards_view::{CardAction, OnCardAction, activity_status};
+use crate::ui::disclosure::disclosure_toggle;
 use crate::ui::harness::{HarnessKind, harness_icon_with_theme};
 use crate::ui::modal::modal_title;
 use crate::ui::motion;
@@ -191,6 +195,17 @@ pub(crate) fn inspector_column<T: 'static>(
     cx: &mut Context<T>,
     on: OnCardAction<T>,
 ) -> Div {
+    inspector_column_with_hint(theme, lang, body, None, cx, on)
+}
+
+pub(crate) fn inspector_column_with_hint<T: 'static>(
+    theme: &'static ThemePalette,
+    lang: UiLang,
+    body: Option<(String, Div)>,
+    empty_hint: Option<Div>,
+    cx: &mut Context<T>,
+    on: OnCardAction<T>,
+) -> Div {
     let card = evidence_card_shell(theme);
     let card = match body {
         Some((key, body)) => card.child(motion::evidence_fade(
@@ -212,7 +227,7 @@ pub(crate) fn inspector_column<T: 'static>(
                     .items_center()
                     .justify_center()
                     .p_4()
-                    .child(inspector_hint(theme, lang)),
+                    .child(empty_hint.unwrap_or_else(|| inspector_hint(theme, lang))),
             ),
     };
     side_slot(theme).child(card)
@@ -378,18 +393,27 @@ pub(crate) fn inspector<T: 'static>(
 
     let mut footer = None;
     if let Some((model, view)) = ready {
-        // 3. What was asked.
-        let asked = section(
-            theme,
-            workspace_text(lang, "What was asked", "Yang diminta"),
-        )
-        .child(inline_url_or_path_text(
-            &format!("inspector-prompt:{}", model.card_id()),
+        // 3. What was asked (collapsible, collapsed to a short summary).
+        let asked = asked_section(
             theme,
             lang,
-            &view.prompt,
-            InlineTextStyle::body(13.5, theme.text_primary),
-        ));
+            &format!("inspector-prompt:{}", model.card_id()),
+            AskedPrompt {
+                clean_body: &view.prompt_clean,
+                task_body: &view.prompt_task,
+                origin: &view.prompt_origin,
+                wrappers: &view.prompt_wrappers,
+                raw_prompt: &view.prompt_raw,
+            },
+            AskedToggles {
+                expanded: model.prompt_expanded(),
+                wrappers_expanded: model.wrappers_expanded(),
+                toggle_prompt: CardAction::TogglePrompt,
+                toggle_wrappers: CardAction::TogglePromptWrappers,
+            },
+            cx,
+            on,
+        );
         content = content.child(asked);
 
         // 4. Recorded timeline (existing timeline_section, preserving run highlights).
@@ -574,9 +598,9 @@ pub(crate) fn inspector<T: 'static>(
         });
 
         // 9. Footer: file.svg + count and event.svg + count, with footer_tooltip.
-        footer = Some(evidence_footer(theme, view.footer_summary(lang)));
+        footer = Some(evidence_footer(theme, lang, view.footer_summary(lang)));
     } else if let Some(live) = selection.live {
-        content = content.child(live_body(theme, lang, live));
+        content = content.child(live_body(theme, lang, live, cx, on));
     } else {
         let message = if selection
             .detail
@@ -649,14 +673,32 @@ fn recorded_box(theme: &ThemePalette, lang: UiLang, coverage: &str, outside: Opt
     box_el
 }
 
-fn evidence_footer(theme: &'static ThemePalette, summary: FooterSummary) -> Div {
+fn evidence_footer(theme: &'static ThemePalette, lang: UiLang, summary: FooterSummary) -> Div {
+    // Explicit localized units inline (`1 file · 20 events` /
+    // `1 berkas · 20 kejadian`); the tooltip keeps the fuller detail
+    // (including `shown` when truncated at MAX_BLOCKS).
+    let unit_labels = [
+        card_text(
+            lang,
+            &CardMsg::EvidenceFilesUnit {
+                files: summary.files,
+                partial_files: summary.partial_files,
+            },
+        ),
+        card_text(
+            lang,
+            &CardMsg::EvidenceEventsUnit {
+                events: summary.events,
+            },
+        ),
+    ];
     let mut counts = div()
         .id("inspector-footer-counts")
         .flex()
         .items_center()
         .gap(px(12.0))
         .min_h(px(24.0));
-    for item in footer_icon_counts(&summary) {
+    for (item, unit_label) in footer_icon_counts(&summary).into_iter().zip(unit_labels) {
         counts = counts.child(
             div()
                 .flex()
@@ -668,7 +710,7 @@ fn evidence_footer(theme: &'static ThemePalette, summary: FooterSummary) -> Div 
                         .font_family(mono_font())
                         .text_size(px(11.5))
                         .text_color(rgb(theme.text_secondary))
-                        .child(item.count.to_string()),
+                        .child(unit_label),
                 ),
         );
     }
@@ -725,11 +767,16 @@ fn properties(
     } else if let Some(display) =
         format_repo_display(summary.project.as_deref(), repo_locator, false)
     {
-        let label_el = div()
+        let mut label_el = div()
             .id("inspector-prop-project")
-            .min_w_0()
-            .truncate()
-            .child(display.label.clone());
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .min_w_0();
+        if summary.project_is_folder {
+            label_el = label_el.child(icon("icons/folder.svg", 12.0, theme.text_secondary));
+        }
+        let label_el = label_el.child(div().min_w_0().truncate().child(display.label.clone()));
         if let Some(target) = display.tooltip_target.as_deref() {
             with_rocky_tooltip(
                 "inspector-prop-project:tooltip",
@@ -747,7 +794,7 @@ fn properties(
             label_el.into_any_element()
         }
     } else {
-        div().child(tr(lang, &Msg::UnknownRepo)).into_any_element()
+        div().child(tr(lang, &Msg::NoRepository)).into_any_element()
     };
     let rows: [(&str, AnyElement); 5] = [
         (
@@ -822,22 +869,37 @@ pub(crate) fn live_files_notice(lang: UiLang, grace: Option<GraceState>) -> &'st
     }
 }
 
-pub(crate) fn live_body(theme: &'static ThemePalette, lang: UiLang, live: &LiveDetail) -> Div {
+pub(crate) fn live_body<T: 'static>(
+    theme: &'static ThemePalette,
+    lang: UiLang,
+    live: &LiveDetail,
+    cx: &mut Context<T>,
+    on: OnCardAction<T>,
+) -> Div {
     let live_id = format!(
         "{}:{}",
         live.summary.key.session_id, live.summary.key.agent_id
     );
-    let asked = section(
-        theme,
-        workspace_text(lang, "What was asked", "Yang diminta"),
-    )
-    .child(inline_url_or_path_text(
-        &format!("live-prompt:{live_id}"),
+    let asked = asked_section(
         theme,
         lang,
-        &live.prompt,
-        InlineTextStyle::body(13.5, theme.text_primary),
-    ));
+        &format!("live-prompt:{live_id}"),
+        AskedPrompt {
+            clean_body: &live.prompt_clean,
+            task_body: &live.prompt_task,
+            origin: &live.prompt_origin,
+            wrappers: &live.prompt_wrappers,
+            raw_prompt: &live.prompt_raw,
+        },
+        AskedToggles {
+            expanded: live.prompt_expanded,
+            wrappers_expanded: live.wrappers_expanded,
+            toggle_prompt: CardAction::ToggleLivePrompt,
+            toggle_wrappers: CardAction::ToggleLiveWrappers,
+        },
+        cx,
+        on,
+    );
     let note = live.status_note.as_ref().map(|note| {
         section(
             theme,
@@ -888,6 +950,251 @@ pub(crate) fn live_body(theme: &'static ThemePalette, lang: UiLang, live: &LiveD
             .child(empty_text(theme, live_files_notice(lang, live.grace))),
         )
         .child(empty_attempts(theme, lang))
+}
+
+/// Collapsed summary for "What was asked": at most 3 lines and ~220 chars of
+/// the task body (falling back to the clean body), word-boundary truncated.
+pub(crate) fn prompt_summary(task_body: &str, clean_body: &str) -> String {
+    const MAX_SUMMARY_CHARS: usize = 220;
+    const MAX_SUMMARY_LINES: usize = 3;
+    let source = if task_body.trim().is_empty() {
+        clean_body
+    } else {
+        task_body
+    };
+    let head = source
+        .lines()
+        .take(MAX_SUMMARY_LINES)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let head = head.trim_end();
+    if head.chars().count() <= MAX_SUMMARY_CHARS {
+        return head.to_string();
+    }
+    let cut: String = head.chars().take(MAX_SUMMARY_CHARS).collect();
+    let trimmed = cut
+        .rsplit_once(char::is_whitespace)
+        .map_or(cut.as_str(), |(whole, _)| whole);
+    format!("{}\u{2026}", trimmed.trim_end())
+}
+
+/// Whether the full prompt differs enough from the summary to offer expansion.
+fn prompt_needs_toggle(task_body: &str, clean_body: &str) -> bool {
+    let summary = prompt_summary(task_body, clean_body);
+    clean_body.trim() != summary.trim_end_matches('\u{2026}').trim()
+}
+
+/// Localized origin badge label for a non-user prompt; `None` for plain user
+/// prompts (no badge shown).
+pub(crate) fn origin_badge_label(lang: UiLang, origin: &PromptOrigin) -> Option<String> {
+    match origin {
+        PromptOrigin::User => None,
+        PromptOrigin::SubAgent { source, .. } => Some(card_text(
+            lang,
+            &CardMsg::OriginSubAgent {
+                source: source.clone(),
+            },
+        )),
+        PromptOrigin::SystemHarness { source } => Some(card_text(
+            lang,
+            &CardMsg::OriginSystem {
+                source: source.clone(),
+            },
+        )),
+        PromptOrigin::SlashCommand { name } => Some(name.clone()),
+    }
+}
+
+fn origin_badge(
+    theme: &'static ThemePalette,
+    lang: UiLang,
+    id_prefix: &str,
+    origin: &PromptOrigin,
+) -> Option<AnyElement> {
+    let label = origin_badge_label(lang, origin)?;
+    let badge = div()
+        .flex_none()
+        .px(px(6.0))
+        .py(px(1.0))
+        .rounded(px(99.0))
+        .bg(rgb(theme.bg_surface_hover))
+        .border_hairline()
+        .border_color(theme.border_subtle)
+        .text_size(px(10.5))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgb(theme.text_secondary))
+        .whitespace_nowrap()
+        .child(label.clone());
+    let thread_id = match origin {
+        PromptOrigin::SubAgent { thread_id, .. } => thread_id.as_deref(),
+        _ => None,
+    };
+    match thread_id {
+        Some(thread_id) => {
+            let spec = TooltipSpec::text(label)
+                .with_mono(thread_id.to_string())
+                .with_copy_target(thread_id.to_string(), lang)
+                .with_max_width(TOOLTIP_URL_MAX_W_PX);
+            Some(with_rocky_tooltip(
+                format!("{id_prefix}:origin:tooltip"),
+                TooltipPlacement::Top,
+                theme,
+                spec,
+                badge,
+            ))
+        }
+        None => Some(badge.into_any_element()),
+    }
+}
+
+/// Collapsible "What was asked" section shared by saved-card detail and the
+/// live inspector: origin badge beside the heading, a collapsed 3-line
+/// summary by default, `Show full prompt (N lines)` + `Copy` actions, and a
+/// secondary collapsed wrapper-context drawer when the envelope parser
+/// stripped harness wrappers.
+/// Prompt fields for one "What was asked" section.
+struct AskedPrompt<'a> {
+    clean_body: &'a str,
+    task_body: &'a str,
+    origin: &'a PromptOrigin,
+    wrappers: &'a [String],
+    raw_prompt: &'a str,
+}
+
+/// Disclosure state and toggle actions for one "What was asked" section.
+struct AskedToggles {
+    expanded: bool,
+    wrappers_expanded: bool,
+    toggle_prompt: CardAction,
+    toggle_wrappers: CardAction,
+}
+
+fn asked_section<T: 'static>(
+    theme: &'static ThemePalette,
+    lang: UiLang,
+    id_prefix: &str,
+    prompt: AskedPrompt<'_>,
+    toggles: AskedToggles,
+    cx: &mut Context<T>,
+    on: OnCardAction<T>,
+) -> Div {
+    let AskedPrompt {
+        clean_body,
+        task_body,
+        origin,
+        wrappers,
+        raw_prompt,
+    } = prompt;
+    let AskedToggles {
+        expanded,
+        wrappers_expanded,
+        toggle_prompt,
+        toggle_wrappers,
+    } = toggles;
+    let style = InlineTextStyle::body(13.5, theme.text_primary);
+    let needs_toggle = prompt_needs_toggle(task_body, clean_body);
+    let summary = prompt_summary(task_body, clean_body);
+    let body_text = if expanded || !needs_toggle {
+        clean_body
+    } else {
+        summary.as_str()
+    };
+
+    let mut section_el = div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .pt_2()
+        .border_t_hairline()
+        .border_color(theme.border_subtle);
+    let mut heading = div().flex().flex_wrap().items_center().gap(px(6.0)).child(
+        div()
+            .text_size(px(12.0))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(rgb(theme.text_secondary))
+            .child(workspace_text(lang, "What was asked", "Yang diminta")),
+    );
+    if let Some(badge) = origin_badge(theme, lang, id_prefix, origin) {
+        heading = heading.child(badge);
+    }
+    section_el = section_el.child(heading).child(inline_url_or_path_text(
+        &format!("{id_prefix}:body"),
+        theme,
+        lang,
+        body_text,
+        style,
+    ));
+
+    {
+        let mut actions = div().flex().flex_wrap().items_center().gap(px(6.0));
+        if needs_toggle || expanded {
+            let lines = clean_body.lines().count().max(1);
+            let toggle_label = if expanded {
+                card_text(lang, &CardMsg::HideFullPrompt)
+            } else {
+                card_text(lang, &CardMsg::ShowFullPrompt { lines })
+            };
+            let action = toggle_prompt.clone();
+            actions = actions.child(disclosure_toggle(
+                theme,
+                SharedString::from(format!("{id_prefix}:toggle")),
+                expanded,
+                toggle_label,
+                None,
+                cx.listener(move |this, _, window, cx| on(this, action.clone(), window, cx)),
+            ));
+        }
+        let raw_copy = raw_prompt.to_string();
+        let copy = kit::button(
+            theme,
+            SharedString::from(format!("{id_prefix}:copy")),
+            card_text(lang, &CardMsg::CopyPrompt),
+            kit::Weight::Quiet,
+            !raw_copy.trim().is_empty(),
+            move |_, _, cx| {
+                if !raw_copy.trim().is_empty() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(raw_copy.clone()));
+                }
+            },
+        );
+        section_el = section_el.child(actions.child(copy));
+    }
+
+    if expanded && !wrappers.is_empty() {
+        let action = toggle_wrappers.clone();
+        let drawer_toggle = disclosure_toggle(
+            theme,
+            SharedString::from(format!("{id_prefix}:wrappers-toggle")),
+            wrappers_expanded,
+            card_text(lang, &CardMsg::WrapperContext { n: wrappers.len() }),
+            None,
+            cx.listener(move |this, _, window, cx| on(this, action.clone(), window, cx)),
+        );
+        section_el = section_el.child(drawer_toggle);
+        if wrappers_expanded {
+            let mut drawer = div().flex().flex_col().gap(px(6.0));
+            for (idx, wrapper) in wrappers.iter().enumerate() {
+                drawer = drawer.child(
+                    div()
+                        .p(px(8.0))
+                        .rounded(px(6.0))
+                        .bg(rgb(theme.bg_surface))
+                        .border_hairline()
+                        .border_color(theme.border_subtle)
+                        .child(inline_url_or_path_text(
+                            &format!("{id_prefix}:wrapper-{idx}"),
+                            theme,
+                            lang,
+                            wrapper,
+                            InlineTextStyle::body(11.5, theme.text_secondary),
+                        )),
+                );
+            }
+            section_el = section_el.child(drawer);
+        }
+    }
+
+    section_el
 }
 
 fn empty_attempts(theme: &ThemePalette, lang: UiLang) -> Div {
@@ -972,6 +1279,58 @@ mod tests {
     use crate::i18n::{CardMsg, UiLang, card_text};
     use crate::now_model::GraceState;
     use crate::ui::theme::ThemeMode;
+
+    #[test]
+    fn prompt_summary_caps_at_three_lines_and_about_220_chars() {
+        use super::{origin_badge_label, prompt_needs_toggle, prompt_summary};
+        use rocky_proto::cards::{PromptOrigin, parse_prompt_envelope};
+
+        let short = "Fix the bug";
+        assert_eq!(prompt_summary(short, short), short);
+        assert!(!prompt_needs_toggle(short, short));
+
+        let many_lines = "one\ntwo\nthree\nfour\nfive";
+        assert_eq!(prompt_summary(many_lines, many_lines), "one\ntwo\nthree");
+        assert!(prompt_needs_toggle(many_lines, many_lines));
+
+        let long = "word ".repeat(80);
+        let summary = prompt_summary(&long, &long);
+        assert!(
+            summary.chars().count() <= 221,
+            "summary too long: {summary:?}"
+        );
+        assert!(summary.ends_with('\u{2026}'));
+        assert!(prompt_needs_toggle(&long, &long));
+
+        // Preamble-bearing prompts summarize from the task body and offer the
+        // full clean body on expand.
+        let parsed = parse_prompt_envelope(
+            "[T3 Code: the agent in T3 thread \"t1\" sent this message, not the user.]\nAct as a reviewer.\n\nAudit the rules. Then file findings.",
+        );
+        assert_eq!(
+            prompt_summary(&parsed.task_body, &parsed.clean_body),
+            "Audit the rules. Then file findings."
+        );
+        assert!(prompt_needs_toggle(&parsed.task_body, &parsed.clean_body));
+        assert_eq!(
+            origin_badge_label(UiLang::En, &parsed.origin),
+            Some("Via T3 Code sub-agent".to_string())
+        );
+        assert_eq!(
+            origin_badge_label(UiLang::Id, &parsed.origin),
+            Some("Via sub-agen T3 Code".to_string())
+        );
+        assert_eq!(origin_badge_label(UiLang::En, &PromptOrigin::User), None);
+        assert_eq!(
+            origin_badge_label(
+                UiLang::En,
+                &PromptOrigin::SlashCommand {
+                    name: "/review".into()
+                }
+            ),
+            Some("/review".to_string())
+        );
+    }
 
     #[test]
     fn summary_value_cell_lets_a_pill_hug_its_text() {

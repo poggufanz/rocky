@@ -687,6 +687,7 @@ fn card_msg_variant_count() -> usize {
         | CardMsg::LoadMore
         | CardMsg::Empty
         | CardMsg::EmptyForProject
+        | CardMsg::Disconnected
         | CardMsg::Loading
         | CardMsg::MetaEdits { .. }
         | CardMsg::MetaImportant { .. }
@@ -767,10 +768,20 @@ fn card_msg_variant_count() -> usize {
         | CardMsg::ShowTranslation
         | CardMsg::Translating
         | CardMsg::EvidenceFooter { .. }
-        | CardMsg::DiffNumbered { .. } => {}
+        | CardMsg::DiffNumbered { .. }
+        | CardMsg::ShowFullPrompt { .. }
+        | CardMsg::HideFullPrompt
+        | CardMsg::CopyPrompt
+        | CardMsg::CopySignature
+        | CardMsg::WrapperContext { .. }
+        | CardMsg::OriginSubAgent { .. }
+        | CardMsg::OriginSystem { .. }
+        | CardMsg::OriginSlash { .. }
+        | CardMsg::EvidenceFilesUnit { .. }
+        | CardMsg::EvidenceEventsUnit { .. } => {}
     };
     let _ = check;
-    86
+    97
 }
 
 #[test]
@@ -1460,6 +1471,195 @@ fn evidence_footer_formats_counts_in_both_languages() {
         ),
         "2 file ditampilkan \u{00b7} 5 kejadian terekam"
     );
+}
+
+#[test]
+fn human_readable_presentation_copy_renders_in_both_languages() {
+    assert_eq!(
+        card_text(UiLang::En, &CardMsg::ShowFullPrompt { lines: 30 }),
+        "Show full prompt (30 lines)"
+    );
+    assert_eq!(
+        card_text(UiLang::En, &CardMsg::ShowFullPrompt { lines: 1 }),
+        "Show full prompt (1 line)"
+    );
+    assert_eq!(
+        card_text(UiLang::Id, &CardMsg::ShowFullPrompt { lines: 30 }),
+        "Tampilkan prompt penuh (30 baris)"
+    );
+    assert_eq!(
+        card_text(UiLang::En, &CardMsg::HideFullPrompt),
+        "Hide full prompt"
+    );
+    assert_eq!(
+        card_text(UiLang::Id, &CardMsg::HideFullPrompt),
+        "Sembunyikan prompt penuh"
+    );
+    assert_eq!(card_text(UiLang::En, &CardMsg::CopyPrompt), "Copy");
+    assert_eq!(card_text(UiLang::Id, &CardMsg::CopyPrompt), "Salin");
+    assert_eq!(
+        card_text(UiLang::En, &CardMsg::WrapperContext { n: 2 }),
+        "System / wrapper context (2)"
+    );
+    assert_eq!(
+        card_text(UiLang::Id, &CardMsg::WrapperContext { n: 2 }),
+        "Konteks sistem / wrapper (2)"
+    );
+    assert_eq!(
+        card_text(
+            UiLang::En,
+            &CardMsg::OriginSubAgent {
+                source: "T3 Code".into()
+            }
+        ),
+        "Via T3 Code sub-agent"
+    );
+    assert_eq!(
+        card_text(
+            UiLang::Id,
+            &CardMsg::OriginSubAgent {
+                source: "T3 Code".into()
+            }
+        ),
+        "Via sub-agen T3 Code"
+    );
+    assert_eq!(
+        card_text(
+            UiLang::En,
+            &CardMsg::EvidenceFilesUnit {
+                files: 1,
+                partial_files: false
+            }
+        ),
+        "1 file"
+    );
+    assert_eq!(
+        card_text(
+            UiLang::Id,
+            &CardMsg::EvidenceFilesUnit {
+                files: 1,
+                partial_files: false
+            }
+        ),
+        "1 berkas"
+    );
+    assert_eq!(
+        card_text(UiLang::En, &CardMsg::EvidenceEventsUnit { events: 20 }),
+        "20 events"
+    );
+    assert_eq!(
+        card_text(UiLang::Id, &CardMsg::EvidenceEventsUnit { events: 20 }),
+        "20 kejadian"
+    );
+    assert_eq!(tr(UiLang::En, &Msg::NoRepository), "No repository");
+    assert_eq!(tr(UiLang::Id, &Msg::NoRepository), "Tanpa repositori");
+
+    assert_eq!(
+        knowledge_text(
+            UiLang::En,
+            &KnowledgeMsg::AttemptExcerpt {
+                count: 3,
+                outcome: "no later run".into(),
+                cmd: "npm test".into(),
+            }
+        ),
+        "3 attempts \u{00b7} no later run \u{00b7} npm test"
+    );
+    assert_eq!(
+        knowledge_text(
+            UiLang::Id,
+            &KnowledgeMsg::AttemptExcerpt {
+                count: 3,
+                outcome: "belum dijalankan lagi".into(),
+                cmd: "npm test".into(),
+            }
+        ),
+        "3 percobaan \u{00b7} belum dijalankan lagi \u{00b7} npm test"
+    );
+    assert_eq!(
+        knowledge_text(
+            UiLang::En,
+            &KnowledgeMsg::AttemptRange {
+                count: 3,
+                span: "4.2s".into(),
+                last: "09:15".into(),
+            }
+        ),
+        "3 attempts over 4.2s \u{00b7} last 09:15"
+    );
+    assert_eq!(
+        knowledge_text(
+            UiLang::Id,
+            &KnowledgeMsg::AttemptRange {
+                count: 3,
+                span: "4,2 dtk".into(),
+                last: "09:15".into(),
+            }
+        ),
+        "3 percobaan dalam 4,2 dtk \u{00b7} terakhir 09:15"
+    );
+    assert_eq!(
+        knowledge_text(UiLang::En, &KnowledgeMsg::AttemptEarlier { n: 2 }),
+        "+2 earlier"
+    );
+    assert_eq!(
+        knowledge_text(UiLang::Id, &KnowledgeMsg::AttemptEarlier { n: 2 }),
+        "+2 lebih lama"
+    );
+    assert_eq!(
+        knowledge_text(UiLang::En, &KnowledgeMsg::ShowAttempts { n: 3 }),
+        "Show 3 attempts"
+    );
+    assert_eq!(
+        knowledge_text(UiLang::Id, &KnowledgeMsg::ShowAttempts { n: 3 }),
+        "Lihat 3 percobaan"
+    );
+    assert_eq!(
+        knowledge_text(UiLang::En, &KnowledgeMsg::CopyCommand),
+        "Copy command"
+    );
+    assert_eq!(
+        knowledge_text(UiLang::Id, &KnowledgeMsg::CopyCommand),
+        "Salin perintah"
+    );
+    assert_eq!(
+        knowledge_text(UiLang::En, &KnowledgeMsg::RawSignature),
+        "Raw / Signature"
+    );
+    assert_eq!(
+        knowledge_text(UiLang::Id, &KnowledgeMsg::ChangesUnknown),
+        "perubahan tidak diketahui"
+    );
+}
+
+#[test]
+fn repo_category_and_worktree_summary_copy_renders_in_both_languages() {
+    assert_eq!(
+        tr(UiLang::En, &Msg::Setup(SetupMsg::RepoCategoryOther)),
+        "Other"
+    );
+    assert_eq!(
+        tr(UiLang::Id, &Msg::Setup(SetupMsg::RepoCategoryOther)),
+        "Lainnya"
+    );
+    let summary = |n: usize, size: &str| SetupMsg::WorktreesSummary {
+        n,
+        size: size.to_string(),
+    };
+    assert_eq!(
+        tr(UiLang::En, &Msg::Setup(summary(18, "62.4 MiB"))),
+        "18 worktrees \u{00b7} 62.4 MiB"
+    );
+    assert_eq!(
+        tr(UiLang::En, &Msg::Setup(summary(1, "62.4 MiB"))),
+        "1 worktree \u{00b7} 62.4 MiB"
+    );
+    assert_eq!(tr(UiLang::En, &Msg::Setup(summary(18, ""))), "18 worktrees");
+    assert_eq!(
+        tr(UiLang::Id, &Msg::Setup(summary(18, "62.4 MiB"))),
+        "18 worktree \u{00b7} 62.4 MiB"
+    );
+    assert_eq!(tr(UiLang::Id, &Msg::Setup(summary(1, ""))), "1 worktree");
 }
 
 #[test]
