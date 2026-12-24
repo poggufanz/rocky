@@ -23,7 +23,15 @@ export const MAX_PROPOSE_DETAIL_CHARS = 200;
 export type ProposalTier = "test-anchored" | "candidate";
 
 export type ProposalOutcome =
-  | { ok: true; record: RationaleRecord; files: string[]; citations: number; tier: ProposalTier; testAnchored: boolean }
+  | {
+      ok: true;
+      record: RationaleRecord;
+      files: string[];
+      citations: number;
+      tier: ProposalTier;
+      testAnchored: boolean;
+      exclusiveWarning?: true;
+    }
   | Extract<RuleGateResult, { ok: false }>;
 
 /**
@@ -53,7 +61,15 @@ function prepareProposal(
   });
   const testAnchored = gate.citations.some((citation) => isTestFilePath(citation.path));
   const tier: ProposalTier = testAnchored ? "test-anchored" : "candidate";
-  return { ok: true, record, files: gate.files, citations: gate.citations.length, tier, testAnchored };
+  return {
+    ok: true,
+    record,
+    files: gate.files,
+    citations: gate.citations.length,
+    tier,
+    testAnchored,
+    ...(gate.exclusiveWarning ? { exclusiveWarning: true as const } : {}),
+  };
 }
 
 export function recordProposal(input: ProposalInput, ctx: Parameters<typeof prepareProposal>[1]): ProposalOutcome {
@@ -83,6 +99,7 @@ const SAFE_DECLINE_DETAILS: Readonly<Record<RuleGateRejectCode, string>> = Objec
 
 const SAFE_UNKNOWN_SYMBOL_RE = /^(?:[A-Za-z_$][\w$]{0,63}(?:\.[A-Za-z_$][\w$]{0,63})?\(\)|`[A-Za-z_$][\w$]{0,63}`)$/u;
 const SAFE_QUANTIFIER_RE = /^[a-z]+(?:\s+[a-z]+){0,2}$/u;
+const SAFE_HINT_SYMBOL_RE = /^(`?)[A-Za-z_$][\w$]{2,47}\1$/u;
 
 export function formatSafeDeclineDetail(outcome: Extract<RuleGateResult, { ok: false }>): string {
   const fallback = SAFE_DECLINE_DETAILS[outcome.code];
@@ -133,9 +150,16 @@ export function formatSafeDeclineDetail(outcome: Extract<RuleGateResult, { ok: f
       break;
     case "low_specificity":
       if (outcome.specificityTarget === "quote" && outcome.quoteIndex !== undefined) {
-        detail = `quote #${outcome.quoteIndex} names no specific identifier or constant`;
+        detail = outcome.quoteCommentOnly
+          ? `quote #${outcome.quoteIndex} is a plain comment; cite a code line containing a specific identifier or symbol`
+          : `quote #${outcome.quoteIndex} names no specific identifier or constant`;
       } else if (outcome.specificityTarget === "claim") {
-        detail = "claim must name an identifier, constant, or cited file from the quoted code";
+        const hints = (outcome.suggestedSymbols ?? [])
+          .filter((sym) => SAFE_HINT_SYMBOL_RE.test(sym) && redactSecretsAtBoundary(sym) === sym)
+          .slice(0, 3);
+        const base = "claim must name an identifier, constant, or cited file from the quoted code";
+        const withHints = hints.length > 0 ? `${base} (e.g. ${hints.join(", ")})` : base;
+        detail = withHints.length <= MAX_PROPOSE_DETAIL_CHARS ? withHints : base;
       }
       break;
     case "unknown_claim_symbol":
@@ -203,24 +227,45 @@ export function proposeRuleHook(stdin: Buffer, opts: { now: number; cwd: string;
     return withMemoryTransaction(tx=>{
       if (!tailReadable(tx.coverage)) return decline("memory_unavailable");
       const records = [...tx.records];
-      const ready: Extract<ProposalOutcome,{ok:true}>[] = [];
-      for (const item of inputs) {
+      // Check every rule before the first write, so a slow check cannot leave part of a batch behind.
+      const outcomes = inputs.map((item) => {
         const outcome = prepareProposal(item,{cwd,now,records,agent,paths});
+        if (outcome.ok) records.push(outcome.record);
+        return outcome;
+      });
+      const written: Record<string, unknown>[] = [];
+      const results: Record<string, unknown>[] = [];
+      for (const [index, outcome] of outcomes.entries()) {
+        const position = batch ? { index } : {};
         if (!outcome.ok) {
-          const existing = ready.some(x=>x.record.id===outcome.existingId) ? undefined : outcome.existingId;
-          return decline(outcome.code,existing,formatSafeDeclineDetail(outcome));
+          results.push({
+            ...position,
+            recorded: false,
+            reason: outcome.code,
+            detail: formatSafeDeclineDetail(outcome),
+            ...(outcome.existingId === undefined ? {} : { existingId: outcome.existingId }),
+          });
+          continue;
         }
-        records.push(outcome.record);
-        ready.push(outcome);
-      }
-      const results = [];
-      for (const outcome of ready) {
-        try { tx.append(outcome.record); }
-        catch {
-          return results.length ? JSON.stringify({recorded:false,reason:"partial_io",results}) : decline("memory_unavailable");
+        try {
+          tx.append(outcome.record);
+        } catch {
+          return written.length > 0
+            ? JSON.stringify({ recorded: false, reason: "partial_io", results: written })
+            : decline("memory_unavailable");
         }
-        results.push({recorded:true,id:outcome.record.id,files:outcome.files,citations:outcome.citations,
-          tier:outcome.tier,testAnchored:outcome.testAnchored});
+        const recorded = {
+          ...position,
+          recorded: true,
+          id: outcome.record.id,
+          files: outcome.files,
+          citations: outcome.citations,
+          tier: outcome.tier,
+          testAnchored: outcome.testAnchored,
+          ...(outcome.exclusiveWarning ? { exclusiveWarning: true as const } : {}),
+        };
+        written.push(recorded);
+        results.push(recorded);
       }
       return JSON.stringify(batch ? {results} : results[0]);
     },paths,{now});

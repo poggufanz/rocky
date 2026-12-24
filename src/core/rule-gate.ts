@@ -60,6 +60,8 @@ export interface RuleGateRejectDiagnostics {
   unknownSymbol?: string;
   matchedQuantifier?: string;
   specificityTarget?: "quote" | "claim";
+  quoteCommentOnly?: boolean;
+  suggestedSymbols?: string[];
 }
 export type RuleGateResult =
   | {
@@ -70,6 +72,8 @@ export type RuleGateResult =
       citations: CodeCitation[];
       claimSymbols?: string[];
       proposedSupersedes?: string;
+      /** True when a closed-world exclusive claim was recorded without a test-file quote (candidate tier). */
+      exclusiveWarning?: true;
     }
   | ({ ok: false; code: RuleGateRejectCode; reason: string } & RuleGateRejectDiagnostics);
 export interface RuleGateContext {
@@ -393,7 +397,14 @@ function witnessCandidates(text: string, exportedSymbols?: ReadonlySet<string>):
     } else if (numeric !== undefined) {
       token = numeric;
     } else if (path !== undefined) {
-      if (path.length >= 4 && /[A-Za-z]/u.test(path) && !isLocalStdMethodChain(path)) token = path;
+      if (isLocalStdMethodChain(path)) {
+        const base = path.slice(0, path.indexOf("."));
+        if (isSpecificIdentifier(base) || isExportedWitnessIdentifier(base, exportedSymbols)) {
+          token = base;
+        }
+      } else if (path.length >= 4 && /[A-Za-z]/u.test(path)) {
+        token = path;
+      }
     } else if (ident !== undefined && (isSpecificIdentifier(ident) || isExportedWitnessIdentifier(ident, exportedSymbols))) {
       token = ident;
     }
@@ -418,12 +429,12 @@ export function extractWitnessTokens(quoteText: string, exportedSymbols?: Readon
   return [...preferred, ...rest].slice(0, MAX_WITNESS_TOKENS);
 }
 
-/** Lowercased token plus its specific dotted/slashed parts, for claim-to-code overlap. */
+/** A token plus its specific dotted/slashed parts, for claim-to-code overlap. */
 function overlapKeys(token: string, exportedSymbols?: ReadonlySet<string>): string[] {
   const parts = token.split(/[./]/u).filter(
     (part) => isSpecificIdentifier(part) || isExportedWitnessIdentifier(part, exportedSymbols),
   );
-  return [token, ...parts].map((key) => key.toLowerCase());
+  return [token, ...parts];
 }
 
 /** Case-insensitive match of `key` in `text`, bounded so it never matches inside a longer identifier. */
@@ -432,23 +443,111 @@ function mentions(text: string, key: string): boolean {
   return new RegExp(`(?<![\\w$])${escaped}(?![\\w$])`, "iu").test(text);
 }
 
+/** `run` or `POST`: a name that also reads as an ordinary word, unlike `Router` or `orderCount`. */
+function readsAsPlainWord(sym: string): boolean {
+  return !isClaimIdentifier(sym) && !/^[A-Z][a-z]/u.test(sym);
+}
+
+const PROSE_AFTER_KIND: ReadonlySet<string> = new Set([
+  "argument", "arguments", "body", "call", "calls", "name", "names", "parameter", "parameters",
+  "result", "results", "signature", "text", "time", "type", "types", "value", "values",
+]);
+
+/**
+ * An export counts when the claim spells it exactly and marks a plain word as code:
+ * `run` in backticks, `run(`, "run function", or "function run". The plural `run(s)` is not a call.
+ */
+function namesExport(text: string, sym: string): boolean {
+  if (sym.length < 3 || KEYWORDS.has(sym.toLowerCase())) return false;
+  const escaped = sym.replace(/\$/gu, "\\$&");
+  const kind = "(?:function|method|helper|class|constant)";
+  // "each function call" and "a class name" are prose about functions and classes.
+  const afterKind = PROSE_AFTER_KIND.has(sym) ? "" : `|${kind}\\s+${escaped}(?![\\w$])`;
+  const pattern = readsAsPlainWord(sym)
+    ? `\`${escaped}\`|(?<![\\w$])(?:${escaped}(?:\\((?!e?s\\))|\\s+${kind}\\b)${afterKind})`
+    : `(?<![\\w$])${escaped}(?![\\w$])`;
+  return new RegExp(pattern, "u").test(text);
+}
+
+/** A quoted token that is only known as code because a cited file exports it follows the export rule. */
+function namesWitness(text: string, key: string, exportedSymbols?: ReadonlySet<string>): boolean {
+  return !isSpecificIdentifier(key) && isExportedWitnessIdentifier(key, exportedSymbols)
+    ? namesExport(text, key)
+    : mentions(text, key);
+}
+
+const SAFE_HINT_SYMBOL_RE = /^[A-Za-z_$][\w$]{2,47}$/u;
+const SENSITIVE_HINT_WORD_RE = /(?:password|passwd|secret|token|credential|authorization|api[-_]?key|private[-_]?key|gh[pousr]_|github_pat_|glpat-|sk-|xox[baprs]-|AKIA|ASIA)/iu;
+
 /**
  * G4: the claim names a witness token (or a specific part of one) from the
- * cited code, or it names a cited file together with a specific identifier.
- * A file name alone is not enough: it lets generic advice through.
+ * cited code, explicitly names a valid exported symbol of a cited file
+ * (`exportedByFile.get(c.path)`), or names a cited file together with a
+ * specific identifier. A file name alone is not enough: it lets generic
+ * advice through.
  */
 function claimIsSpecific(
   excerpt: string,
   citations: readonly CodeCitation[],
-  exportedSymbols?: ReadonlySet<string>,
+  exportedByFile?: ReadonlyMap<string, ReadonlySet<string>>,
+  allExportedSymbols?: ReadonlySet<string>,
 ): boolean {
-  const keys = new Set(citations.flatMap((c) => c.witnessTokens.flatMap((token) => overlapKeys(token, exportedSymbols))));
-  if ([...keys].some((key) => mentions(excerpt, key))) return true;
+  const keys = new Set(citations.flatMap((c) => c.witnessTokens.flatMap((token) => overlapKeys(token, allExportedSymbols))));
+  if ([...keys].some((key) => namesWitness(excerpt, key, allExportedSymbols))) return true;
+  if (exportedByFile !== undefined) {
+    for (const citation of citations) {
+      const exported = exportedByFile.get(citation.path);
+      if (exported === undefined) continue;
+      for (const sym of exported) {
+        if (namesExport(excerpt, sym)) return true;
+      }
+    }
+  }
   const citedNames = new Set(citations.map((c) => basename(c.path).toLowerCase()));
   if (![...citedNames].some((name) => mentions(excerpt, name))) return false;
-  return witnessCandidates(excerpt, exportedSymbols).some(
-    (token) => !citedNames.has(token.toLowerCase()) && (isSpecificIdentifier(token) || isExportedWitnessIdentifier(token, exportedSymbols)),
+  return witnessCandidates(excerpt, allExportedSymbols).some(
+    (token) => !citedNames.has(token.toLowerCase())
+      && (isSpecificIdentifier(token)
+        || (isExportedWitnessIdentifier(token, allExportedSymbols) && namesExport(excerpt, token))),
   );
+}
+
+/** Collect up to 3 safe, redacted identifier hints (plain words in backticks, as G4 wants them), prioritizing witnessTokens from the rule's own quotes before other file exports. */
+function collectSafeSpecificityHints(
+  citations: readonly CodeCitation[],
+  exportedByFile: ReadonlyMap<string, ReadonlySet<string>>,
+  allExportedSymbols: ReadonlySet<string>,
+): string[] {
+  const out: string[] = [];
+  const consider = (raw: string): void => {
+    const hint = readsAsPlainWord(raw) ? `\`${raw}\`` : raw;
+    if (out.length >= 3 || out.includes(hint)) return;
+    if (!SAFE_HINT_SYMBOL_RE.test(raw)) return;
+    if (KEYWORDS.has(raw.toLowerCase()) || RUNTIME_GLOBALS.has(raw) || STD_METHODS.has(raw)) return;
+    if (SENSITIVE_HINT_WORD_RE.test(raw)) return;
+    if (redactSecretsAtBoundary(raw) !== raw) return;
+    out.push(hint);
+  };
+  for (const citation of citations) {
+    for (const token of citation.witnessTokens) {
+      for (const key of overlapKeys(token, allExportedSymbols)) consider(key);
+    }
+  }
+  for (const citation of citations) {
+    const exported = exportedByFile.get(citation.path);
+    if (exported !== undefined) {
+      for (const sym of exported) consider(sym);
+    }
+  }
+  return out;
+}
+
+function isPlainLineCommentQuote(text: string): boolean {
+  const nonEmpty = text
+    .split(/\r?\n/u)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  return nonEmpty.length > 0 && nonEmpty.every((line) => line.startsWith("//"));
 }
 
 function reject(
@@ -469,6 +568,10 @@ function reject(
     ...(diagnostics?.unknownSymbol === undefined ? {} : { unknownSymbol: diagnostics.unknownSymbol }),
     ...(diagnostics?.matchedQuantifier === undefined ? {} : { matchedQuantifier: diagnostics.matchedQuantifier }),
     ...(diagnostics?.specificityTarget === undefined ? {} : { specificityTarget: diagnostics.specificityTarget }),
+    ...(diagnostics?.quoteCommentOnly === undefined ? {} : { quoteCommentOnly: diagnostics.quoteCommentOnly }),
+    ...(diagnostics?.suggestedSymbols === undefined || diagnostics.suggestedSymbols.length === 0
+      ? {}
+      : { suggestedSymbols: diagnostics.suggestedSymbols }),
   };
 }
 
@@ -765,10 +868,18 @@ export function validateRuleProposal(input: ProposalInput, ctx: RuleGateContext)
       return reject("secret_in_quote", `quote #${qi + 1} contains a secret`, { quoteIndex: qi + 1 });
     }
     if (witnessTokens.length === 0) {
-      return reject("low_specificity", `quote #${qi + 1} in ${quote.path} names no specific identifier or constant`, {
-        quoteIndex: qi + 1,
-        specificityTarget: "quote",
-      });
+      const quoteCommentOnly = isPlainLineCommentQuote(span.matchedText);
+      return reject(
+        "low_specificity",
+        quoteCommentOnly
+          ? `quote #${qi + 1} in ${quote.path} is a plain line comment; cite a code line with an identifier or symbol`
+          : `quote #${qi + 1} in ${quote.path} names no specific identifier or constant`,
+        {
+          quoteIndex: qi + 1,
+          specificityTarget: "quote",
+          ...(quoteCommentOnly ? { quoteCommentOnly: true } : {}),
+        },
+      );
     }
     const predicate = extractPredicateSignature(span.matchedText);
     citations.push({
@@ -781,11 +892,15 @@ export function validateRuleProposal(input: ProposalInput, ctx: RuleGateContext)
     });
   }
 
-  // G4: the claim must name something the cited code actually contains,
-  // and explicit code symbols named in the claim must exist in the cited files.
-  if (!claimIsSpecific(excerpt, citations, allExportedSymbols)) {
+  // G4: the claim must name something the cited code actually contains
+  // (a citation witness token, an exported symbol of a cited file, or a
+  // cited filename + specific identifier), and explicit code symbols named
+  // in the claim must exist in the cited files.
+  if (!claimIsSpecific(excerpt, citations, exportedByFile, allExportedSymbols)) {
+    const suggestedSymbols = collectSafeSpecificityHints(citations, exportedByFile, allExportedSymbols);
     return reject("low_specificity", "claim names no identifier, constant, or cited file from the quoted code", {
       specificityTarget: "claim",
+      ...(suggestedSymbols.length > 0 ? { suggestedSymbols } : {}),
     });
   }
   const unknownSymbol = findUnknownExplicitClaimSymbol(excerpt, contents);
@@ -807,11 +922,11 @@ export function validateRuleProposal(input: ProposalInput, ctx: RuleGateContext)
   ).length;
   if (recent >= maxInWindow) return reject("rate_limited", `${recent} proposals in this repository within the window`);
 
-  // G7: closed-world claims need a test-file citation.
+  // G7: closed-world claims without a test-file citation stay candidate-tier
+  // with `exclusiveWarning: true` instead of hard-rejecting, preserving tier
+  // differentiation (test-anchored vs candidate) while avoiding retry churn.
   const matchedQuantifier = findExclusiveQuantifier(excerpt);
-  if (matchedQuantifier !== undefined && !citations.some((c) => isTestFilePath(c.path))) {
-    return reject("unanchored_exclusive", "an exclusive claim needs a quote from a test file", { matchedQuantifier });
-  }
+  const exclusiveWarning = matchedQuantifier !== undefined && !citations.some((c) => isTestFilePath(c.path));
 
   // Prefer source/contract files when binding claimSymbols so deleting or renaming
   // a secondary test file never stales an intact production contract.
@@ -829,5 +944,6 @@ export function validateRuleProposal(input: ProposalInput, ctx: RuleGateContext)
     citations,
     ...(claimSymbols.length === 0 ? {} : { claimSymbols }),
     ...(input.supersedes === undefined ? {} : { proposedSupersedes: input.supersedes }),
+    ...(exclusiveWarning ? { exclusiveWarning: true as const } : {}),
   };
 }

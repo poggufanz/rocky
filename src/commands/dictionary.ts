@@ -916,6 +916,7 @@ function whyPropose(args: readonly string[], sinks: Pick<Sinks, "speak" | "suppo
   }
   const count = outcome.citations;
   speak(`Rule proposal recorded with ${count} citation${count === 1 ? "" : "s"}, pending review.`);
+  if (outcome.exclusiveWarning === true) support(RATIONALE_SCOPE_NOTE);
   // Record ids are internal: shown only under ROCKY_VERBOSE=1, like the rest of `why`.
   if (isVerbose()) support(`Record id ${terminalSafe(outcome.record.id, MAX_OUTPUT_LINE_BYTES)}.`);
   return 0;
@@ -934,6 +935,7 @@ interface ProposalTriageJsonEntry {
   files: string[];
   excerpt: string;
   ts: number;
+  exclusiveWarning?: true;
 }
 
 function parseWhyProposalsArgs(args: readonly string[]): { showStale: boolean; limit: number; offset: number; json: boolean } {
@@ -1005,10 +1007,11 @@ function proposalTriageJsonEntry(entry: FileRationaleEntry): ProposalTriageJsonE
     files,
     excerpt: truncateUtf8(safeTerminalLine(cleanExcerpt), MAX_RATIONALE_DISPLAY_BYTES).value,
     ts: entry.record.ts,
+    ...(entry.standing.exclusiveWarning ? { exclusiveWarning: true as const } : {}),
   };
 }
 
-function formatProposalTriageEntry(entry: FileRationaleEntry): [string, string] {
+function formatProposalTriageEntry(entry: FileRationaleEntry): string[] {
   const safeId = terminalSafe(entry.record.id, MAX_OUTPUT_LINE_BYTES);
   const filesText = entry.record.files && entry.record.files.length > 0
     ? entry.record.files.join(", ")
@@ -1018,6 +1021,7 @@ function formatProposalTriageEntry(entry: FileRationaleEntry): [string, string] 
   return [
     terminalSafe(`  ${safeId}  [${entry.standing.tier} | ${entry.standing.status}]  ${safeFiles}`, MAX_OUTPUT_LINE_BYTES),
     terminalSafe(`          ${safeExcerpt}`, MAX_OUTPUT_LINE_BYTES),
+    ...(entry.standing.exclusiveWarning ? [RATIONALE_SCOPE_NOTE] : []),
   ];
 }
 
@@ -1060,17 +1064,13 @@ function whyProposals(
   if (pending.length > 0) {
     speak(`Pending proposals in this repository (${pending.length}):`);
     for (const entry of pending) {
-      const [header, excerpt] = formatProposalTriageEntry(entry);
-      support(header);
-      support(excerpt);
+      for (const line of formatProposalTriageEntry(entry)) support(line);
     }
   }
   if (stale.length > 0 || parsed.showStale) {
     speak(`Stale rules hidden from default reads (${stale.length}):`);
     for (const entry of stale) {
-      const [header, excerpt] = formatProposalTriageEntry(entry);
-      support(header);
-      support(excerpt);
+      for (const line of formatProposalTriageEntry(entry)) support(line);
     }
   }
   support("Actions: rocky why --accept <id> | rocky why --retire <id> | rocky invariants --promote <id>");

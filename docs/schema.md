@@ -1350,8 +1350,9 @@ never the code itself.
 Batch `propose_rule` accepts one to three requests in `rules`. Optional
 `digest` on a quote must match its normalized live snippet hash. Optional
 `lineStart` is accepted but not used to find the quote. A quote that appears
-more than once in its file is declined; send a longer snippet. The server
-verifies all items under one lock before any append. A partial write replies
-with `partial_io` and the confirmed prefix in `results`. A duplicate is a
+more than once in its file is declined; send a longer snippet. The server checks
+every item under one lock before any append, then records the accepted ones and
+reports the others as declined in `results`, each with its `index`. A partial
+write replies with `partial_io` and only the confirmed items. A duplicate is a
 decline, never another append. A refusal of the whole call, such as a used-up
 session budget, is a single object without `results`.

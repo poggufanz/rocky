@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type { ExplainRecord, FailureRecord, MemoryRecord, RationaleRecord, TripleRecord } from "../core/memory-read.js";
@@ -139,7 +139,7 @@ test("new tool descriptions are concrete and schemas expose their bounds", () =>
   };
   assert.deepEqual(search.inputSchema, {
     type: "object", additionalProperties: false, properties: {
-      query: { type: "string", minLength: 1, maxLength: 500 },
+      query: { type: "string", minLength: 0, maxLength: 500 },
       kind: { type: "string", enum: ["failure", "fix", "triple", "note", "rationale", "explain"] },
       limit: { type: "integer", minimum: 1, maximum: 20 },
       includeAll: includeAllSchema,
@@ -1429,7 +1429,10 @@ test("fetch not-found answers disclose incomplete canonical memory coverage", as
 test("knowledge tool validators reject malformed, out-of-range, and unknown arguments", async () => {
   const signal = new AbortController().signal;
   const invalid = [
-    ["search_knowledge", { query: "" }],
+    ["search_knowledge", { query: 1 }],
+    ["search_knowledge", { query: " ".repeat(501) }],
+    ["search_knowledge", { query: "", kind: "failure" }],
+    ["search_knowledge", { query: "   ", limit: 5 }],
     ["search_knowledge", { query: "x", limit: 21 }],
     ["fetch_record", {}],
     ["fetch_record", { id: 1 }],
@@ -1445,6 +1448,26 @@ test("knowledge tool validators reject malformed, out-of-range, and unknown argu
     ["teach_lookup", { path: "x", extra: true }],
   ] as const;
   for (const [name, args] of invalid) await assert.rejects(knowledgeRegistry().call(name, args, signal), McpInvalidParamsError);
+});
+
+test("search_knowledge schema allows empty query and normalizes empty or whitespace query to overview mode", async () => {
+  const definitions = registry().list();
+  const search = definitions.find((tool) => tool.name === "search_knowledge");
+  assert.ok(search);
+  const queryProp = (search.inputSchema.properties as Record<string, Record<string, unknown>>).query;
+  assert.equal(queryProp.minLength, 0);
+
+  const signal = new AbortController().signal;
+  const tools = knowledgeRegistry();
+  const baseline = await tools.call("search_knowledge", {}, signal);
+  const emptyQuery = await tools.call("search_knowledge", { query: "" }, signal);
+  const spacesQuery = await tools.call("search_knowledge", { query: "   " }, signal);
+  const tabsNewlinesQuery = await tools.call("search_knowledge", { query: "\t\n " }, signal);
+
+  assert.equal(baseline.structuredContent.mode, "overview");
+  assert.deepEqual(emptyQuery.structuredContent, baseline.structuredContent);
+  assert.deepEqual(spacesQuery.structuredContent, baseline.structuredContent);
+  assert.deepEqual(tabsNewlinesQuery.structuredContent, baseline.structuredContent);
 });
 
 test("raw runtime accepts cwd while sanitized runtime does not", async () => {
@@ -3560,6 +3583,69 @@ test("propose_rule broker spawns hook propose-rule and accepts only known replie
   }
 });
 
+test("propose_rule broker and tool registry preserve mixed batch results, index, and exclusiveWarning without degrading to broker_failed", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "rocky-propose-batch-broker-"));
+  try {
+    const child = join(dir, "child.mjs");
+    writeFileSync(child, [
+      "const chunks = [];",
+      "for await (const chunk of process.stdin) chunks.push(chunk);",
+      "const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));",
+      "process.stdout.write(parsed.rules ? parsed.rules[0].claim : parsed.claim);",
+    ].join("\n"));
+    const broker = createProposeRuleBroker({ execPath: process.execPath, entry: child, cwd: dir, env: process.env, timeoutMs: 5000 });
+    const signal = new AbortController().signal;
+    const mixedPayload = {
+      results: [
+        { index: 0, recorded: true, id: "220684e7-1f45-4fe2-afd2-52cee3d882eb", files: ["src/retry.ts"], citations: 1, tier: "candidate", testAnchored: false, exclusiveWarning: true },
+        { index: 1, recorded: false, reason: "low_specificity", detail: "claim must name an identifier (e.g. retryBackoff)" },
+        { index: 2, recorded: true, id: "330684e7-1f45-4fe2-afd2-52cee3d882ec", files: ["src/retry.ts", "src/retry.test.ts"], citations: 2, tier: "test-anchored", testAnchored: true },
+      ],
+    };
+    const batchArgs = [
+      { ...proposeArgs, claim: JSON.stringify(mixedPayload) },
+      proposeArgs,
+      proposeArgs,
+    ];
+    const brokerOut = await broker.proposeBatch!(batchArgs, signal);
+    assert.ok(Array.isArray(brokerOut));
+    assert.deepEqual(brokerOut, mixedPayload.results);
+
+    // Malformed entry inside batch still fails closed as broker_failed.
+    const badBatchOut = await broker.proposeBatch!([
+      { ...proposeArgs, claim: JSON.stringify({ results: [{ recorded: false, reason: "invented_reason" }, mixedPayload.results[0]] }) },
+      proposeArgs,
+    ], signal);
+    assert.deepEqual(badBatchOut, { recorded: false, reason: "broker_failed" });
+
+    // Tool registry preserves mixed results and counts only recorded:true items toward session budget (2 of 5).
+    const tools = proposeRegistry({
+      writeToolsEnabled: true,
+      proposeRuleEnabled: true,
+      proposeRuleBroker: broker,
+    });
+    const res = await tools.call("propose_rule", { rules: batchArgs }, signal);
+    assert.equal(res.isError, undefined);
+    assert.deepEqual(res.structuredContent, mixedPayload);
+    // 3 more single proposals fit within the 5-per-session budget because only 2 succeeded in the mixed batch.
+    for (let i = 0; i < 3; i += 1) {
+      const okOne = await tools.call("propose_rule", {
+        ...proposeArgs,
+        claim: JSON.stringify({ recorded: true, id: `r-ok-${i}`, files: ["src/retry.ts"], citations: 1 }),
+      }, signal);
+      assert.equal(okOne.structuredContent.recorded, true);
+    }
+    const sixth = await tools.call("propose_rule", {
+      ...proposeArgs,
+      claim: JSON.stringify({ recorded: true, id: "r-ok-over", files: ["src/retry.ts"], citations: 1 }),
+    }, signal);
+    assert.equal(sixth.structuredContent.recorded, false);
+    assert.equal(sixth.structuredContent.reason, "rate_limited");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("search_knowledge(explain) round-trips through fetch_record under sanitized and raw exposure", async () => {
   const dir = mkdtempSync(join(tmpdir(), "rocky-mcp-explain-"));
   const signal = new AbortController().signal;
@@ -3707,5 +3793,131 @@ test("custom provider fetch_record snapshots valid explain records and rejects m
   const badCall = await customMalformed.call("fetch_record", { id: "bad-exp" }, signal);
   assert.equal(badCall.isError, true);
   assert.equal((badCall.structuredContent.error as { code: string }).code, "not_found");
+});
+
+test("every durable id returned by search_knowledge(mode=overview) resolves via fetch_record for both candidate and test-anchored tiers", async () => {
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "rocky-overview-fetch-")));
+  const repo = join(root, "repo");
+  const home = join(root, "home");
+  const prevHome = process.env.ROCKY_HOME;
+  const prevCwd = process.cwd();
+  const signal = new AbortController().signal;
+  try {
+    mkdirSync(join(repo, "src", "policy"), { recursive: true });
+    mkdirSync(join(repo, "test"), { recursive: true });
+    mkdirSync(join(repo, ".git"), { recursive: true });
+    mkdirSync(home, { recursive: true });
+    writeFileSync(
+      join(repo, "src", "policy", "compiler.ts"),
+      "export function compilePolicyRules(input: string[]) {\n  return input.map((rule, sourceIndex) => ({ rule, sourceIndex }));\n}\n",
+      "utf8",
+    );
+    writeFileSync(
+      join(repo, "src", "policy", "wire-codec.ts"),
+      "export const ENVELOPE_VERSION = 2;\nexport function verifyWireTrailer(trailer: string) { return trailer.startsWith('v2:'); }\n",
+      "utf8",
+    );
+    writeFileSync(
+      join(repo, "test", "wire-codec.test.ts"),
+      "assert.equal(verifyWireTrailer('v2:ok'), true);\n",
+      "utf8",
+    );
+
+    const { proposeRuleHook } = await import("../commands/propose-rule.js");
+    const env = { ...process.env, ROCKY_HOME: home, ROCKY_PROPOSE_RULE: "on" };
+    const now = Date.now() - 2_000;
+    const hookOut = JSON.parse(proposeRuleHook(Buffer.from(JSON.stringify({
+      rules: [
+        {
+          claim: "compilePolicyRules preserves sourceIndex across normalized policy rules.",
+          files: ["src/policy/compiler.ts"],
+          quotes: [{ path: "src/policy/compiler.ts", text: "return input.map((rule, sourceIndex) => ({ rule, sourceIndex }));" }],
+        },
+        {
+          claim: "verifyWireTrailer accepts only versioned trailers matching ENVELOPE_VERSION.",
+          files: ["src/policy/wire-codec.ts"],
+          quotes: [{ path: "src/policy/wire-codec.ts", text: "return trailer.startsWith('v2:');" }],
+        },
+        {
+          claim: "verifyWireTrailer only accepts v2 prefixed wire trailers per unit test coverage.",
+          files: ["src/policy/wire-codec.ts", "test/wire-codec.test.ts"],
+          quotes: [
+            { path: "src/policy/wire-codec.ts", text: "export const ENVELOPE_VERSION = 2;" },
+            { path: "test/wire-codec.test.ts", text: "assert.equal(verifyWireTrailer('v2:ok'), true);" },
+          ],
+        },
+      ],
+    })), { now, cwd: repo, env })) as { results: Array<{ recorded: boolean; id: string; tier: string }> };
+    assert.equal(hookOut.results.length, 3);
+    assert.equal(hookOut.results.every((r) => r.recorded === true), true);
+
+    // Also append a sensitive-id candidate rationale so sanitized overview issues an rk-h-... handle.
+    const memoryPath = resolveRockyPaths({ ROCKY_HOME: home }).memory;
+    const sensitiveCandidate = {
+      kind: "rationale",
+      id: "rat-token-ghp_1234567890abcdefghijklmnopqrstuvwxyz",
+      ts: now - 500,
+      v: 1,
+      cwd: repo,
+      agent: "generic",
+      rationale_fidelity: "raw",
+      source: "propose",
+      excerpt: "ENVELOPE_VERSION stays pinned to 2 for wire compatibility.",
+      files: ["src/policy/wire-codec.ts"],
+      citations: [{ path: "src/policy/wire-codec.ts", lineStart: 1, lineEnd: 1, snippetHash: "0".repeat(32), witnessTokens: ["ENVELOPE_VERSION"] }],
+    };
+    writeFileSync(memoryPath, `${readFileSync(memoryPath, "utf8")}${JSON.stringify(sensitiveCandidate)}\n`, "utf8");
+
+    process.env.ROCKY_HOME = home;
+    process.chdir(repo);
+
+    for (const exposure of ["sanitized", "raw"] as const) {
+      const tools = createToolRegistry({
+        exposure,
+        memory: createMemoryQueries(),
+        recallWithAi: disabledRecallWithAi,
+        writeToolsEnabled: false,
+      });
+      const overview = await tools.call("search_knowledge", {}, signal);
+      assert.equal(overview.isError, undefined);
+      const body = overview.structuredContent as {
+        mode: string;
+        repoIndex: Array<{ id: string; tier: string; anchorStatus: string; files: string[]; exclusiveWarning?: true }>;
+        coverage: { scanned: number; complete: boolean };
+      };
+      assert.equal(body.mode, "overview");
+      assert.equal(body.coverage.scanned, 4);
+      assert.equal(body.coverage.complete, true);
+      assert.equal(body.repoIndex.length, 4);
+      assert.ok(body.repoIndex.some((e) => e.tier === "test-anchored"));
+      assert.ok(body.repoIndex.filter((e) => e.tier === "candidate").length === 3);
+
+      for (const entry of body.repoIndex) {
+        const fetched = await tools.call("fetch_record", { id: entry.id }, signal);
+        assert.equal(fetched.isError, undefined, `fetch_record failed for ${exposure} ${entry.tier} id=${entry.id}: ${JSON.stringify(fetched.structuredContent)}`);
+        const payload = fetched.structuredContent as {
+          record: { kind: string; tier: string; anchorStatus: string; files: string[]; text: string; exclusiveWarning?: true };
+          coverage: { scanned: number; complete: boolean };
+        };
+        assert.equal(payload.record.kind, "rationale");
+        assert.equal(payload.record.tier, entry.tier);
+        assert.equal(payload.record.anchorStatus, entry.anchorStatus);
+        assert.deepEqual(payload.record.files, entry.files);
+        assert.equal(payload.record.exclusiveWarning, entry.exclusiveWarning);
+        assert.equal(payload.coverage.scanned, 4);
+        assert.equal(payload.coverage.complete, true);
+      }
+
+      // A truncated/typo UUID must still fail closed with not_found without affecting subsequent valid fetches.
+      const typo = await tools.call("fetch_record", { id: "4c1aab94-6f49-969d-8ba9504cc108" }, signal);
+      assert.equal(typo.isError, true);
+      assert.equal((typo.structuredContent.error as { code: string }).code, "not_found");
+    }
+  } finally {
+    process.chdir(prevCwd);
+    if (prevHome === undefined) delete process.env.ROCKY_HOME;
+    else process.env.ROCKY_HOME = prevHome;
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 

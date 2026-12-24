@@ -2,7 +2,7 @@ import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import type { Exposure } from "../core/config-read.js";
-import { hasCanonicalMemoryQueries, hasDurableMemoryQueries, loadDurableMemorySnapshot, loadDurableMemorySnapshotOrThrow, queryRecall, searchKnowledgeWithStanding, queryStats, whyFilePathRelation } from "../core/memory-query.js";
+import { fetchRecord as fetchMemoryRecord, hasCanonicalMemoryQueries, hasDurableMemoryQueries, loadDurableMemorySnapshot, loadDurableMemorySnapshotOrThrow, queryRecall, searchKnowledgeWithStanding, queryStats, whyFilePathRelation } from "../core/memory-query.js";
 import type { DurableMemorySnapshot, KnowledgeCoverageSummary, KnowledgeSearchHit, KnowledgeSearchQuery, MemoryQueries, RecallHit, RecallQuery, RecentFailuresQuery, StatsQuery, WhyFileEvidence, WhyFilePathRelation } from "../core/memory-query.js";
 import type { RecallAiOutcome, RecallWithAiPort } from "../ai/port.js";
 import { discoverRelatedAndRepoInvariants, discoverRepoOverview, rationalesForFileWithStanding, type FileRationaleEntry, type RelatedRationaleEntry, type RepoInvariantIndexEntry, type RepoOverviewResult } from "../core/dictionary.js";
@@ -395,7 +395,12 @@ type ParsedKnowledgeArgs =
 function parseKnowledgeArgs(args: unknown): ParsedKnowledgeArgs {
   const value = objectArgs(args);
   rejectUnknown(value, ["query", "kind", "limit", "includeAll"]);
-  if (value.query === undefined) {
+  if (value.query !== undefined) {
+    if (typeof value.query !== "string" || [...value.query].length > 500) {
+      throw new McpInvalidParamsError("invalid params");
+    }
+  }
+  if (value.query === undefined || value.query.trim().length === 0) {
     if (value.kind !== undefined || value.limit !== undefined || value.includeAll !== undefined) {
       throw new McpInvalidParamsError(
         "invalid params",
@@ -403,9 +408,6 @@ function parseKnowledgeArgs(args: unknown): ParsedKnowledgeArgs {
       );
     }
     return { mode: "overview" };
-  }
-  if (typeof value.query !== "string" || [...value.query].length < 1 || [...value.query].length > 500) {
-    throw new McpInvalidParamsError("invalid params");
   }
   if (value.kind !== undefined && value.kind !== "failure" && value.kind !== "fix" && value.kind !== "triple" && value.kind !== "note" && value.kind !== "rationale" && value.kind !== "explain") {
     throw new McpInvalidParamsError("invalid params");
@@ -521,9 +523,9 @@ function descriptors(exposure: Exposure): readonly McpToolDefinition[] {
     },
     {
       name: "search_knowledge", title: "Search project knowledge",
-      description: "Start with {} for active repo rules and counts, or pass query (Example: 'npm permission denied') to search failures, fixes, and changes; call fetch_record(id) only if truncated. anchorStatus 'fresh' matches disk; stale rules hidden (hiddenStale) unless includeAll. When hiddenStale > 0 with no active hits (staleGuidance), trust current code on disk and stop calling MCP without retrying. .rocky/invariants.md ranks first live.",
+      description: "Pass {} for active repo rules, or query (Example: 'npm permission denied') for failures/fixes/changes; fetch_record(id) only if truncated. 'fresh'=disk; stale hidden (hiddenStale). If hiddenStale>0 with no active hits, trust current code on disk and stop calling MCP. .rocky/invariants.md ranks first.",
       inputSchema: schema({
-        query: { type: "string", minLength: 1, maxLength: 500 },
+        query: { type: "string", minLength: 0, maxLength: 500 },
         kind: { type: "string", enum: ["failure", "fix", "triple", "note", "rationale", "explain"] },
         limit: { type: "integer", minimum: 1, maximum: 20 },
         includeAll: { type: "boolean", description: INCLUDE_ALL_DESCRIPTION },
@@ -531,12 +533,12 @@ function descriptors(exposure: Exposure): readonly McpToolDefinition[] {
     },
     {
       name: "fetch_record", title: "Fetch memory record",
-      description: "Fetch full detail for one id from search_knowledge or truncated why_file repoIndex. Example: {\"id\":\"a1b2\"}. Check tier/anchorStatus: 'fresh' cites disk; unanchored triples carry recorded reasoning.",
+      description: "Full detail for one id from search_knowledge or truncated why_file repoIndex. Example: {\"id\":\"a1b2\"}. 'fresh' cites disk; unanchored is advisory.",
       inputSchema: schema({ id: { type: "string" } }, ["id"]), annotations: ANNOTATIONS,
     },
     {
       name: "why_file", title: "Why file changed",
-      description: "File triples, rationales, 1-hop relatedRationales, repoIndex (fetch_record only if summary ends with '...'), and recorded agent change cards, read-only, with no code. A relative path resolves against the server's working directory. Example: {\"path\":\"src/app.css\"}. .rocky/invariants.md (tier repo-invariant) ranks first; 'fresh' matches disk, 'drifted'/unanchored is advisory. Stale notes are hidden (hiddenStale); when hiddenStale > 0 with no active hits (staleGuidance), trust current code on disk and stop calling MCP without retrying.",
+      description: "File triples, rationales, relatedRationales, repoIndex (fetch_record only if '...'), and recorded agent change cards, read-only, with no code. A relative path resolves against the server's working directory. Example: {\"path\":\"src/app.css\"}. .rocky/invariants.md ranks first; 'fresh'=disk, 'drifted'=advisory. If hiddenStale>0 with no active hits, trust current code on disk and stop calling MCP.",
       inputSchema: schema({
         path: { type: "string", maxLength: MAX_FIELD_BYTES },
         limit: { type: "integer", minimum: 1, maximum: 10 },
@@ -555,7 +557,7 @@ function descriptors(exposure: Exposure): readonly McpToolDefinition[] {
     },
     {
       name: "activity_recent", title: "Recent listening activity",
-      description: "Newest listening events (metadata only; no scan/write). Example: {\"repo\": \"/work/repo\", \"limit\": 20}.",
+      description: "Newest listening events (no scan/write). Example: {\"repo\":\"/work/repo\",\"limit\":20}.",
       inputSchema: schema({
         repo: { type: "string", maxLength: MAX_FIELD_BYTES },
         limit: { type: "integer", minimum: 1, maximum: 50 },
@@ -564,7 +566,7 @@ function descriptors(exposure: Exposure): readonly McpToolDefinition[] {
     },
     {
       name: "activity_for_file", title: "Listening evidence for file",
-      description: "Listening evidence chain for one relative path (metadata only; no scan/write). Example: {\"repo\": \"/work/repo\", \"path\": \"src/app.ts\"}.",
+      description: "Listening chain for one relative path (no scan/write). Example: {\"repo\":\"/work/repo\",\"path\":\"src/app.ts\"}.",
       inputSchema: schema({
         repo: { type: "string", maxLength: MAX_FIELD_BYTES },
         path: { type: "string", maxLength: MAX_FIELD_BYTES },
@@ -573,7 +575,7 @@ function descriptors(exposure: Exposure): readonly McpToolDefinition[] {
     },
     {
       name: "bundles_list", title: "List work bundles",
-      description: "Work-episode and commit bundles by exact IDs only (no scan/write). Example: {\"repo\": \"/work/repo\", \"limit\": 20}.",
+      description: "Work-episode/commit bundles by ID (no scan/write). Example: {\"repo\":\"/work/repo\",\"limit\":20}.",
       inputSchema: schema({
         repo: { type: "string", maxLength: MAX_FIELD_BYTES },
         limit: { type: "integer", minimum: 1, maximum: 50 },
@@ -582,7 +584,7 @@ function descriptors(exposure: Exposure): readonly McpToolDefinition[] {
     },
     {
       name: "bundle_get", title: "Get one bundle",
-      description: "Graph subview for one bundle: per-file evidence, sources, coverage (no scan/write). Example: {\"repo\": \"/work/repo\", \"bundle\": \"episode-1\"}.",
+      description: "Graph subview for one bundle (no scan/write). Example: {\"repo\":\"/work/repo\",\"bundle\":\"episode-1\"}.",
       inputSchema: schema({
         repo: { type: "string", maxLength: MAX_FIELD_BYTES },
         bundle: { type: "string", maxLength: MAX_FIELD_BYTES },
@@ -590,7 +592,7 @@ function descriptors(exposure: Exposure): readonly McpToolDefinition[] {
     },
     {
       name: "session_timeline", title: "Native session timeline",
-      description: "Paginated graph events for one native session (metadata only; no scan/write). Example: {\"repo\": \"/work/repo\", \"session\": \"s1\"}.",
+      description: "Graph events for one native session (no scan/write). Example: {\"repo\":\"/work/repo\",\"session\":\"s1\"}.",
       inputSchema: schema({
         repo: { type: "string", maxLength: MAX_FIELD_BYTES },
         session: { type: "string", maxLength: MAX_FIELD_BYTES },
@@ -627,9 +629,23 @@ function descriptors(exposure: Exposure): readonly McpToolDefinition[] {
   return catalog.map((name) => byName.get(name)!);
 }
 
+const PROPOSE_QUOTE_ITEM_SCHEMA = schema({
+  path: { type: "string", minLength: 1, maxLength: PROPOSE_PATH_MAX },
+  text: { type: "string", minLength: 1, maxLength: PROPOSE_QUOTE_TEXT_MAX },
+  digest: { type: "string", pattern: "^[0-9a-f]{32}$" },
+  lineStart: { type: "integer", minimum: 1 },
+}, ["path", "text"]);
+
+const PROPOSE_RULE_COMPACT_ITEM_SCHEMA = schema({
+  claim: { type: "string", minLength: 1, maxLength: PROPOSE_CLAIM_TEXT_MAX },
+  files: { type: "array", minItems: 1, maxItems: PROPOSE_MAX_ITEMS, items: { type: "string", minLength: 1, maxLength: PROPOSE_PATH_MAX } },
+  quotes: { type: "array", minItems: 1, maxItems: PROPOSE_MAX_ITEMS, items: PROPOSE_QUOTE_ITEM_SCHEMA },
+  supersedes: { type: "string", minLength: 1, maxLength: PROPOSE_SUPERSEDES_MAX },
+}, ["claim", "files", "quotes"]);
+
 const PROPOSE_RULE_DEFINITION: McpToolDefinition = {
   name: "propose_rule", title: "Propose rule",
-  description: "Propose a durable rule backed by verbatim quotes from repo-relative regular files. Cite exported APIs/constants; quote paths must be in files with a concrete identifier. Exclusive claims (only/never/always/must not) need a test-file quote (earns test-anchored tier). Pass supersedes(id) to refine.",
+  description: "Propose a durable rule with verbatim quotes from repo-relative regular files (cite exported APIs/constants + concrete identifier). Add a test quote for test-anchored tier; only/never/always claims without one get exclusiveWarning. Batch rules evaluate per item. Pass supersedes(id) to refine.",
   inputSchema: schema({
     claim: {
       type: "string", minLength: 1, maxLength: PROPOSE_CLAIM_TEXT_MAX,
@@ -637,18 +653,13 @@ const PROPOSE_RULE_DEFINITION: McpToolDefinition = {
     },
     files: {
       type: "array", minItems: 1, maxItems: PROPOSE_MAX_ITEMS,
-      description: "1-3 existing repo-relative regular file paths.",
+      description: "1-3 repo-relative regular file paths.",
       items: { type: "string", minLength: 1, maxLength: PROPOSE_PATH_MAX },
     },
     quotes: {
       type: "array", minItems: 1, maxItems: PROPOSE_MAX_ITEMS,
       description: "1-3 verbatim snippets (16-200 B) from files.",
-      items: schema({
-        path: { type: "string", minLength: 1, maxLength: PROPOSE_PATH_MAX },
-        text: { type: "string", minLength: 1, maxLength: PROPOSE_QUOTE_TEXT_MAX },
-        digest: {type:"string",pattern:"^[0-9a-f]{32}$"},
-        lineStart: {type:"integer",minimum:1},
-      }, ["path", "text"]),
+      items: PROPOSE_QUOTE_ITEM_SCHEMA,
     },
     supersedes: {
       type: "string", minLength: 1, maxLength: PROPOSE_SUPERSEDES_MAX,
@@ -664,7 +675,7 @@ const BATCH_DEFINITION: McpToolDefinition = {
   description: `${PROPOSE_RULE_DEFINITION.description} Send claim, files and quotes for one rule, or only rules for one to three.`,
   inputSchema: schema({
     ...(PROPOSE_RULE_DEFINITION.inputSchema.properties as Record<string, unknown>),
-    rules: { type: "array", minItems: 1, maxItems: 3, items: PROPOSE_RULE_DEFINITION.inputSchema },
+    rules: { type: "array", minItems: 1, maxItems: 3, items: PROPOSE_RULE_COMPACT_ITEM_SCHEMA },
   }),
 };
 
@@ -2399,18 +2410,22 @@ export function createToolRegistry(options: CreateToolRegistryOptions): McpToolR
             ?? {recorded:false as const,reason:"broker_failed"};
           const opaque = (id: string, path: string): string =>
             options.exposure === "sanitized" ? projectOpaqueId(id, path, { fields: [] }, true) : id;
-          const project=(reply:import("./expectation-broker.js").ProposeRuleBrokerResult)=>{
+          const project=(reply:import("./expectation-broker.js").ProposeRuleBrokerResult, idx?: number)=>{
             if (reply.recorded) sessionRecordedProposals++;
+            const indexField = batch ? { index: reply.index ?? idx } : {};
             return reply.recorded
             ? {
+              ...indexField,
               recorded: true,
               id: opaque(reply.id, "id"),
               files: reply.files,
               citations: reply.citations,
               ...(reply.tier === undefined ? {} : { tier: reply.tier }),
               ...(reply.testAnchored === undefined ? {} : { testAnchored: reply.testAnchored }),
+              ...(reply.exclusiveWarning === true ? { exclusiveWarning: true as const } : {}),
             }
             : {
+              ...indexField,
               recorded: false,
               reason: reply.reason,
               ...(reply.detail === undefined ? {} : { detail: reply.detail }),
@@ -2418,7 +2433,7 @@ export function createToolRegistry(options: CreateToolRegistryOptions): McpToolR
             };
           };
           if (!Array.isArray(outcome)) return buildResult(project(outcome));
-          const results=outcome.map(project);
+          const results=outcome.map((item, idx) => project(item, idx));
           return buildResult(results.length===inputs.length ? {results} : {recorded:false,reason:"partial_io",results});
         } finally {
           sessionInFlightProposals -= inputs.length;
@@ -2775,10 +2790,25 @@ export function createToolRegistry(options: CreateToolRegistryOptions): McpToolR
             const id = parseFetchArgs(args);
             const readState: SafeMemoryReadState = { failed: false };
             const resolvedId = resolveKnowledgeId(id);
+            const durableCanonical = canonicalMemory && hasDurableMemoryQueries(options.memory);
+            // Share one paired durable snapshot (same path as `search_knowledge(mode="overview")`)
+            // so record lookup, rationale lifecycle folding, and coverage come from one atomic read.
+            const durableSnapshot = durableCanonical
+              ? safeReadMemory<DurableMemorySnapshot | undefined>(
+                () => loadDurableMemorySnapshotOrThrow(options.memory),
+                undefined,
+                canonicalMemory,
+                readState,
+              )
+              : undefined;
             const record = resolvedId === undefined
               ? undefined
-              : safeReadMemory(() => options.memory.fetchRecord(resolvedId), undefined, canonicalMemory, readState);
-            const coverage = memoryCoverage(options.memory, readState.failed, coverageReader);
+              : durableCanonical
+                ? (durableSnapshot === undefined ? undefined : fetchMemoryRecord(durableSnapshot.records, resolvedId))
+                : safeReadMemory(() => options.memory.fetchRecord(resolvedId), undefined, canonicalMemory, readState);
+            const coverage = durableCanonical && durableSnapshot !== undefined && !readState.failed
+              ? durableSnapshot.coverage
+              : memoryCoverage(options.memory, readState.failed, coverageReader);
             pairedCoverage = coverage;
             try {
               if (record === undefined || typeof record !== "object" || record === null || Array.isArray(record)) return notFoundResult(coverage);
@@ -2792,7 +2822,6 @@ export function createToolRegistry(options: CreateToolRegistryOptions): McpToolR
               // read, every supported kind must stay on a bounded snapshot
               // path.  The durable parser may inspect canonical records, but
               // must never reread a changing custom object.
-              const durableCanonical = canonicalMemory && hasDurableMemoryQueries(options.memory);
               const parsedCanonical = canonicalMemory ? parseMemoryRecord(record) : undefined;
               const normalized = canonicalMemory
                 ? (durableCanonical && parsedCanonical?.kind === "rationale" && recordObject.anchorCorrupt === true
@@ -2810,7 +2839,7 @@ export function createToolRegistry(options: CreateToolRegistryOptions): McpToolR
               if (normalized === undefined || normalized.kind === "note") return notFoundResult(coverage);
               let rationaleStanding: RationaleStanding | undefined;
               if (normalized.kind === "rationale" && canonicalMemory) {
-                const snapshot = safeReadMemory(
+                const snapshot = durableSnapshot ?? safeReadMemory(
                   () => (hasDurableMemoryQueries(options.memory) ? loadDurableMemorySnapshot(options.memory) : undefined),
                   undefined,
                 );

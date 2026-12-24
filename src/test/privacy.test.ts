@@ -1073,3 +1073,12 @@ test("projectRepoIndex and projectKnowledgeHits sanitize unsafe IDs and invarian
   assert.equal(raw.repoIndex[1]?.invariantId, "sk-abcdefghijklm");
 });
 
+test("redactText hides long secrets made of capitalized words", () => {
+  const secret = "CorrectHorseBatteryStapleGardenWindow";
+  for (const line of [
+    `VAULT_SEED=${secret}`, `{"clientSecret":"${secret}"}`, `client_secret: ${secret}`, `DB_PASSWORD: ${secret}`,
+    `const dbPassword: string = "${secret}"`, `curl -u admin:${secret} https://example.test`,
+    `gpg --passphrase ${secret}`, `Cookie: session=${secret}`, `bash f.sh ${secret}`,
+  ]) assert.equal(redactText(line, "/home/ada").includes(secret), false, line);
+});
+

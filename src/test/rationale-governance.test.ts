@@ -1930,7 +1930,7 @@ describe("MCP stop guidance, clean empty coverage, and neighbor hiddenStale", ()
 });
 
 describe("MCP overview mode and P0 hardening", () => {
-  it("rejects search_knowledge filters without query while keeping empty query invalid", async () => {
+  it("rejects search_knowledge filters without query while normalizing empty/whitespace query to overview", async () => {
     const registry = createToolRegistry({
       writeToolsEnabled: false,
       exposure: "sanitized",
@@ -1940,23 +1940,26 @@ describe("MCP overview mode and P0 hardening", () => {
     });
     const signal = new AbortController().signal;
     for (const badArgs of [
-      { query: "" },
       { kind: "rationale" },
       { limit: 5 },
       { includeAll: true },
       { kind: "failure", limit: 3 },
+      { query: "", kind: "rationale" },
+      { query: "   ", limit: 5 },
     ]) {
       await assert.rejects(
         registry.call("search_knowledge", badArgs, signal),
         (err: unknown) => {
           assert.ok(err instanceof McpInvalidParamsError);
-          if (!("query" in badArgs)) {
-            assert.match(err.safeHint ?? "", /pass \{\} for repo overview/i);
-          }
+          assert.match(err.safeHint ?? "", /pass \{\} for repo overview/i);
           return true;
         },
       );
     }
+    const baseline = await registry.call("search_knowledge", {}, signal);
+    assert.equal(baseline.structuredContent.mode, "overview");
+    assert.deepEqual((await registry.call("search_knowledge", { query: "" }, signal)).structuredContent, baseline.structuredContent);
+    assert.deepEqual((await registry.call("search_knowledge", { query: "   " }, signal)).structuredContent, baseline.structuredContent);
   });
 
   it("handles empty, all-stale, stale-with-other-evidence, and mixed lifecycle overview states", async () => {
