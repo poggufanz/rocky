@@ -77,6 +77,10 @@ On Windows, the desk's Done list shows a project's change cards again. It had co
 
 In the desk's change card detail, diff lines show their code again instead of "…", and the agent's words under "Agent said" read as plain text: no markdown bold, backticks, headings, list markers, code fences, or link syntax. Paths, slashes, and an `*` used as an operator stay as written.
 
+`rocky why <file>`, MCP `why_file`, and the repository overview (`search_knowledge` with an empty query) no longer show an agent's proposal next to the newer one that replaces it. The replacement also shows for files that only the old proposal named. The old one comes back if its replacement is retired or goes stale, and `rocky why --all` still lists it, marked as superseded. It also stays where a replacement you promoted has no matching rule in `.rocky/invariants.md`. A reason a person wrote or accepted is never hidden this way.
+
+The repository overview now includes reasons a person recorded with `rocky why --add` without naming a file. Before, it left them out. They come first, up to eight of the ten places, and reasons that name a file fill the rest. If some do not fit, `ownerRulesHidden` says how many, for example `+5 aturan owner tersembunyi`.
+
 `rocky why <file>` no longer says that no record names a file when change cards for it are listed below.
 
 When desk hooks are installed in the same Claude Code settings file, `rocky setup --desk-hooks` and automatic setup remove rocky's `hook agent-event claude-code` entries, because the desk hook already hears Claude Code. Removing desk hooks does not put them back; run `rocky setup --agent-hooks` for that. `rocky setup --status` reports them as retired.

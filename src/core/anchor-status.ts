@@ -602,21 +602,45 @@ export function compareRationaleStandings(a: RationaleStanding, b: RationaleStan
 }
 
 /**
- * Builds a lazy predicate reporting whether a stale rationale id is already
- * covered by an active, non-stale replacement (`proposedSupersedes`) in the
- * same repository (`cwd`), so `hiddenStale` does not emit a teaser for
- * resolved drift. Performs no extra file reads when no record carries
- * `proposedSupersedes`.
+ * Whether `candidate` can stand in for the note it names: not when it is older,
+ * and not without files, because it would then show nowhere in its place. Of two
+ * notes from the same millisecond that name each other, one must stay.
  */
-export function createProposedReplacementChecker(
+export function canReplace(candidate: RationaleRecord, replaced: RationaleRecord): boolean {
+  if (candidate.id === replaced.id || (candidate.files?.length ?? 0) === 0) return false;
+  const namedBack = replaced.proposedSupersedes === candidate.id;
+  return candidate.ts > replaced.ts || (candidate.ts === replaced.ts && (!namedBack || candidate.id > replaced.id));
+}
+
+/**
+ * Whether a replacement still speaks for the rule it took over. A promoted one
+ * does so only through its repo invariant, so its id must be in `promotedIds`:
+ * the invariants the caller can show here.
+ */
+export function isActiveReplacement(id: string, standing: RationaleStanding, promotedIds: ReadonlySet<string>): boolean {
+  return !standing.lifecycle.retired
+    && standing.status !== "stale"
+    && standing.evidence?.status !== "invalidated"
+    && (!standing.lifecycle.promoted || promotedIds.has(id));
+}
+
+/**
+ * Builds a lazy lookup of the newest active, non-stale replacement
+ * (`proposedSupersedes`) of a rationale in the same repository (`cwd`), so a
+ * replaced agent note is not shown next to its replacement and `hiddenStale`
+ * does not emit a teaser for resolved drift. Performs no extra file reads when
+ * no record carries `proposedSupersedes`.
+ */
+export function createProposedReplacementFinder(
   records: readonly MemoryRecord[],
   lifecycle: ReadonlyMap<string, LifecycleState>,
   fallbackCwd: string,
   now: number,
   fileCache: Map<string, CachedFileRead>,
-): (staleRecord: RationaleRecord) => boolean {
+  promotedIds: ReadonlySet<string>,
+): (replaced: RationaleRecord) => RationaleRecord | undefined {
   let byTarget: Map<string, RationaleRecord[]> | undefined;
-  return (staleRecord: RationaleRecord): boolean => {
+  return (replaced: RationaleRecord): RationaleRecord | undefined => {
     if (byTarget === undefined) {
       byTarget = new Map();
       for (const candidate of records) {
@@ -627,17 +651,37 @@ export function createProposedReplacementChecker(
         else list.push(candidate);
       }
     }
-    const replacements = byTarget.get(staleRecord.id);
-    if (replacements === undefined) return false;
-    const staleCwd = staleRecord.cwd || fallbackCwd;
+    const replacements = byTarget.get(replaced.id);
+    if (replacements === undefined) return undefined;
+    const replacedCwd = replaced.cwd || fallbackCwd;
+    let newest: RationaleRecord | undefined;
     for (const replacement of replacements) {
-      if (replacement.id === staleRecord.id) continue;
+      if (!canReplace(replacement, replaced) || (newest !== undefined && replacement.ts <= newest.ts)) continue;
       const repCwd = replacement.cwd || fallbackCwd;
-      if (!sameCwd(repCwd, staleCwd, process.platform)) continue;
+      if (!sameCwd(repCwd, replacedCwd, process.platform)) continue;
       const standing = evaluateRationaleStanding(replacement, lifecycle, repCwd, fileCache);
-      if (!standing.lifecycle.retired && standing.status !== "stale") return true;
+      if (isActiveReplacement(replacement.id, standing, promotedIds)) newest = replacement;
     }
-    return false;
+    return newest;
+  };
+}
+
+/**
+ * Standing of a rationale once its active replacement is known. An agent note
+ * gives way to it; a note a person wrote, accepted, or promoted keeps its own
+ * standing, because an agent proposal must not hide the owner's word.
+ */
+export function standingWithReplacement(
+  record: RationaleRecord,
+  standing: RationaleStanding,
+  replacement: RationaleRecord | undefined,
+): RationaleStanding {
+  const { retired, accepted, promoted } = standing.lifecycle;
+  if (replacement === undefined || record.source !== "propose" || retired || accepted || promoted) return standing;
+  return {
+    ...standing,
+    hidden: true,
+    lifecycle: { ...standing.lifecycle, retired: true, supersededBy: replacement.id },
   };
 }
 

@@ -21,10 +21,11 @@ import {
 } from "./related-files.js";
 import { isAgentEnvelopeText } from "./envelope.js";
 import {
-  createProposedReplacementChecker,
+  createProposedReplacementFinder,
   evaluateRationaleStanding,
   findInPlaceRenamedRecords,
   hasWholeWord,
+  isActiveReplacement,
   nearbySources,
   matchingAnchor,
   matchInPlaceRename,
@@ -1058,11 +1059,7 @@ export function searchKnowledgeWithStanding(
         if (seen.has(candidate.id) || !sameCwd(candidate.cwd, record.cwd, process.platform)) continue;
         const standing = getStanding(candidate);
         if (
-          !standing.lifecycle.retired
-          && standing.status !== "stale"
-          && standing.evidence?.status !== "invalidated"
-          // A promoted note speaks only through its repo invariant, so that must be present.
-          && (!standing.lifecycle.promoted || promotedIds.has(candidate.id))
+          isActiveReplacement(candidate.id, standing, promotedIds)
           && (active === undefined || candidate.ts > active.ts)
         ) {
           active = candidate;
@@ -1099,7 +1096,7 @@ export function searchKnowledgeWithStanding(
     ? repoInvariantHits(repo, input.query, fileCache, now)
     : [];
   for (const hit of invariantHits) scored.push({ hit, hidden: false });
-  const hasActiveReplacement = createProposedReplacementChecker(records, lifecycle, input.cwd || process.cwd(), now, fileCache);
+  const activeReplacementOf = createProposedReplacementFinder(records, lifecycle, input.cwd || process.cwd(), now, fileCache, promotedIds);
   for (const hit of ranked.hits.slice(0, Math.max(ranked.limit * 3, STANDING_WINDOW_MIN))) {
     const record = hit.kind === "rationale" ? ranked.rationales.get(hit.id) : undefined;
     if (record === undefined) {
@@ -1127,7 +1124,7 @@ export function searchKnowledgeWithStanding(
       && !standing.lifecycle.retired
       && !standing.lifecycle.promoted
       && replacement === undefined
-      && !hasActiveReplacement(record)
+      && activeReplacementOf(record) === undefined
     ) hiddenStale += 1;
     const hidden = standing.hidden || promotedToRepo;
     if (hidden && input.includeAll !== true) continue;

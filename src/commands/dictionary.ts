@@ -5,7 +5,7 @@ import { describeMemoryCoverage } from "../core/coverage.js";
 import { csConceptCounts, digestBuckets, listProposalTriageEntries, queryDictionary, queryNotes, quizCandidates, rationalesForFileWithStanding, type DictionaryHit, type FileRationaleEntry, type NoteHit } from "../core/dictionary.js";
 import {
   captureFileAnchors,
-  createProposedReplacementChecker,
+  createProposedReplacementFinder,
   evaluateRationaleStanding,
   foldRationaleLifecycle,
   rationaleStandingPath,
@@ -709,12 +709,14 @@ function sayFileRationales(
   support: (line: string) => void,
   entries: readonly FileRationaleEntry[],
 ): void {
-  for (const { record, standing } of entries) {
+  for (const { record, standing, standsIn } of entries) {
     const excerpt = terminalSafe(record.excerpt, MAX_RATIONALE_DISPLAY_BYTES).trim();
     speak(terminalSafe(`${rationaleTierLabel(standing.tier, standing.status)}: ${excerpt}`, MAX_OUTPUT_LINE_BYTES));
     support(standing.tier === "repo-invariant"
       ? REPO_INVARIANT_EVIDENCE
       : terminalSafe(reasonEvidence(record), MAX_OUTPUT_LINE_BYTES));
+    if (standsIn === true) support(terminalSafe(`  (recorded for ${(record.files ?? []).join(", ")})`, MAX_OUTPUT_LINE_BYTES));
+    if (standing.lifecycle.supersededBy !== undefined) support("  (superseded by a newer reason)");
     rationaleStandingNotes(support, standing, rationaleStandingPath(record));
   }
 }
@@ -1503,7 +1505,7 @@ export function why(argv: string[], deps: DictionaryCommandDeps = {}): number {
   const lifecycle = foldRationaleLifecycle(memory.filter((record) => isOperationalMemoryRecord(record, now)));
   const repo = loadRepoInvariants(cwd);
   const promotedIds = promotedInvariantIds(repo?.notes);
-  const hasActiveReplacement = createProposedReplacementChecker(memory, lifecycle, cwd, now, fileCache);
+  const activeReplacementOf = createProposedReplacementFinder(memory, lifecycle, cwd, now, fileCache, promotedIds);
   for (const triple of hits) {
     const selected = fileForQuery(triple, path);
     const where = selected
@@ -1535,7 +1537,7 @@ export function why(argv: string[], deps: DictionaryCommandDeps = {}): number {
         && standing.status === "stale"
         && !standing.lifecycle.retired
         && !standing.lifecycle.promoted
-        && !hasActiveReplacement(rationaleRecord)
+        && activeReplacementOf(rationaleRecord) === undefined
       ) {
         hiddenStaleIdSet.add(rationaleRecord.id);
       }
