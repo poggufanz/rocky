@@ -76,8 +76,29 @@ pub enum InboxUiAction {
     BatchAct {
         action: InboxAction,
     },
+    /// Inline confirmation before retiring one rule.
+    RetireAskSingle {
+        item_id: String,
+    },
+    /// Inline confirmation before retiring the selected rules.
+    RetireAskBatch,
+    RetireCancel,
+    RetireConfirmSingle {
+        item_id: String,
+        lane: InboxLane,
+        repo_key: Option<String>,
+    },
+    RetireConfirmBatch,
     RetryLast,
+    Reconnect,
     DismissError,
+}
+
+/// Which retire action is waiting for its second step, if any.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RetireAsk {
+    Single(String),
+    Batch,
 }
 
 /// Recoverable inbox request error surfaced in the dock and inspector.
@@ -142,6 +163,7 @@ pub struct InboxModel {
     pending_query: Option<PendingQuery>,
     pending_actions: BTreeMap<u64, PendingAction>,
     batch_selected: BTreeSet<String>,
+    retire_ask: Option<RetireAsk>,
     selected: Option<InboxSelectedItem>,
     error: Option<InboxError>,
     last_failed: Option<RetryAction>,
@@ -353,6 +375,7 @@ impl InboxModel {
         self.collapsed = false;
         self.repo_key = None;
         self.batch_selected.clear();
+        self.retire_ask = None;
         self.bump();
         !was_focus || repo_changed || self.snapshot_revision.is_none()
     }
@@ -371,6 +394,7 @@ impl InboxModel {
         self.repo_key = normalized;
         if repo_changed || snoozed_changed {
             self.batch_selected.clear();
+            self.retire_ask = None;
             // Clear stale items from the previous repo filter before the new snapshot arrives.
             if repo_changed {
                 self.risky_changes.items.clear();
@@ -394,6 +418,7 @@ impl InboxModel {
         }
         self.include_snoozed = include;
         self.batch_selected.clear();
+        self.retire_ask = None;
         self.bump();
         true
     }
@@ -449,6 +474,55 @@ impl InboxModel {
             self.batch_selected.clear();
             self.bump();
         }
+    }
+
+    pub fn ask_retire_single(&mut self, item_id: &str) {
+        self.retire_ask = Some(RetireAsk::Single(item_id.to_string()));
+        self.bump();
+    }
+
+    pub fn ask_retire_batch(&mut self) {
+        self.retire_ask = Some(RetireAsk::Batch);
+        self.bump();
+    }
+
+    pub fn cancel_retire_ask(&mut self) {
+        if self.retire_ask.take().is_some() {
+            self.bump();
+        }
+    }
+
+    /// The retire action awaiting its second step, if any.
+    pub fn retire_asked(&self) -> Option<&RetireAsk> {
+        self.retire_ask.as_ref()
+    }
+
+    pub fn retire_single_asked(&self, item_id: &str) -> bool {
+        matches!(&self.retire_ask, Some(RetireAsk::Single(id)) if id == item_id)
+    }
+
+    pub fn retire_batch_asked(&self) -> bool {
+        matches!(self.retire_ask, Some(RetireAsk::Batch))
+    }
+
+    /// Second step for one rule. True only when it was asked first.
+    pub fn confirm_retire_single(&mut self, item_id: &str) -> bool {
+        if self.retire_single_asked(item_id) {
+            self.retire_ask = None;
+            self.bump();
+            return true;
+        }
+        false
+    }
+
+    /// Second step for the selected rules. True only when batch was asked first.
+    pub fn confirm_retire_batch(&mut self) -> bool {
+        if self.retire_batch_asked() {
+            self.retire_ask = None;
+            self.bump();
+            return true;
+        }
+        false
     }
 
     pub fn dismiss_error(&mut self) {
@@ -674,6 +748,15 @@ impl InboxModel {
                         .iter()
                         .any(|item| item.id == *selected_id)
                 });
+                if let Some(RetireAsk::Single(item_id)) = &self.retire_ask
+                    && !self
+                        .rule_triage
+                        .items
+                        .iter()
+                        .any(|item| &item.id == item_id)
+                {
+                    self.retire_ask = None;
+                }
                 let mut triage_selection_lost = false;
                 if let Some(selected) = self.selected.clone() {
                     match selected {
@@ -779,6 +862,7 @@ impl InboxModel {
 
     /// Clears in-flight requests when the daemon pipe drops.
     pub fn on_disconnect(&mut self) -> bool {
+        self.retire_ask = None;
         if self.pending_query.is_none() && self.pending_actions.is_empty() {
             return false;
         }
@@ -1296,5 +1380,67 @@ mod tests {
         assert!(model.is_loading());
         assert!(model.on_disconnect());
         assert!(!model.is_loading());
+    }
+
+    #[test]
+    fn retire_needs_confirmation_for_single_and_batch() {
+        let mut model = InboxModel::new();
+        let _ = model.build_query(1, 1_000);
+        model.on_server_msg(
+            &ServerMsg::InboxSnapshot {
+                id: 1,
+                revision: 1,
+                risky_changes: RiskyChangeLane::default(),
+                rule_triage: RuleTriageLane {
+                    items: vec![
+                        sample_triage("triage:r1", "r1", RuleTriageKind::Proposal),
+                        sample_triage("triage:r2", "r2", RuleTriageKind::Stale),
+                    ],
+                    batchable: true,
+                    ..Default::default()
+                },
+            },
+            1_100,
+        );
+
+        // Single: only the asked item can confirm, cancel closes the ask.
+        assert!(!model.confirm_retire_single("triage:r1"));
+        model.ask_retire_single("triage:r1");
+        assert!(model.retire_single_asked("triage:r1"));
+        assert!(!model.retire_single_asked("triage:r2"));
+        assert!(!model.confirm_retire_single("triage:r2"));
+        assert!(model.retire_single_asked("triage:r1"));
+        model.cancel_retire_ask();
+        assert!(!model.retire_single_asked("triage:r1"));
+        assert!(!model.confirm_retire_single("triage:r1"));
+
+        // Batch: single ask does not confirm batch and vice versa.
+        model.ask_retire_single("triage:r1");
+        assert!(!model.confirm_retire_batch());
+        model.ask_retire_batch();
+        assert!(model.retire_batch_asked());
+        assert!(!model.confirm_retire_single("triage:r1"));
+
+        // A fresh snapshot without the asked item drops the single ask.
+        model.ask_retire_single("triage:r9");
+        let _ = model.build_query(2, 1_200);
+        model.on_server_msg(
+            &ServerMsg::InboxSnapshot {
+                id: 2,
+                revision: 2,
+                risky_changes: RiskyChangeLane::default(),
+                rule_triage: RuleTriageLane {
+                    items: vec![sample_triage("triage:r1", "r1", RuleTriageKind::Proposal)],
+                    batchable: true,
+                    ..Default::default()
+                },
+            },
+            1_300,
+        );
+        assert!(!model.retire_single_asked("triage:r9"));
+
+        model.ask_retire_batch();
+        assert!(model.confirm_retire_batch());
+        assert!(!model.retire_batch_asked());
     }
 }

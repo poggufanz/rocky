@@ -34,6 +34,14 @@ pub enum CardAction {
         note_id: String,
     },
     ToggleOriginal(String),
+    /// Expands or collapses the full prompt in card detail "What was asked".
+    TogglePrompt,
+    /// Expands or collapses the wrapper-context drawer in card detail.
+    TogglePromptWrappers,
+    /// Expands or collapses the full prompt in the live inspector.
+    ToggleLivePrompt,
+    /// Expands or collapses the wrapper-context drawer in the live inspector.
+    ToggleLiveWrappers,
     /// Closes the live syntax note shown on the running activity row, by the id it painted.
     CloseSyntaxNote(String),
 }

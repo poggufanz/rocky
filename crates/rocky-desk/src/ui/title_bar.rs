@@ -151,12 +151,12 @@ impl Tab {
 /// Whether the outer top bar should be rendered above the current view.
 ///
 /// Platforms with a custom caption (Windows, or Linux when `Decorations::Client`
-/// is active) always keep the bar for its drag handle and window buttons.
-/// Platforms with a native OS title bar (macOS, or Linux when `Decorations::Server`
-/// is active) omit the top bar when the view suppresses the bar brand (Onboarding)
-/// so no empty strip sits underneath the native OS title bar.
-pub const fn show_title_bar(show_brand: bool, has_custom_caption: bool) -> bool {
-    has_custom_caption || show_brand
+/// is active) render the single custom top bar with drag strip and window buttons.
+/// Platforms with a native OS server-side title bar (macOS, or Linux `Decorations::Server`)
+/// omit the outer top bar completely so the OS owns the single title, drag strip, and
+/// window controls without a duplicate "Rocky" bar underneath.
+pub const fn show_title_bar(_show_brand: bool, has_custom_caption: bool) -> bool {
+    has_custom_caption
 }
 
 /// The mark from the app icon, decoded once.
@@ -206,25 +206,33 @@ pub fn title_bar(
             bar = bar.rounded_tr(px(CLIENT_CORNER_RADIUS));
         }
     }
+    let compact = f32::from(window.viewport_size().width) < 300.0;
     if props.show_brand {
-        bar = bar.child(drag(
-            brand(theme).id("title-brand").h_full().pl(px(7.0)).pr_3(),
-            caption,
-            controls,
-        ));
+        let mut brand_el = brand(theme, !compact).id("title-brand").h_full();
+        brand_el = if compact {
+            brand_el.pl(px(4.0)).pr(px(4.0))
+        } else {
+            brand_el.pl(px(7.0)).pr_3()
+        };
+        bar = bar.child(drag(brand_el, caption, controls));
     }
     bar = bar
         .child(drag(
-            div().id("title-drag").flex_1().h_full(),
+            div().id("title-drag").flex_1().min_w_0().h_full(),
             caption,
             controls,
         ))
-        .child(div().flex_none().mr(px(8.0)).child(theme_toggle(
-            props.lang,
-            props.theme_mode,
-            props.keyboard_nav,
-            on_toggle,
-        )));
+        .child(
+            div()
+                .flex_none()
+                .mr(px(if compact { 2.0 } else { 8.0 }))
+                .child(theme_toggle(
+                    props.lang,
+                    props.theme_mode,
+                    props.keyboard_nav,
+                    on_toggle,
+                )),
+        );
     match caption {
         CaptionMode::Native => {}
         CaptionMode::Windows => {
@@ -245,29 +253,27 @@ pub fn title_bar(
 
 pub(crate) const BRAND_WORDMARK: &str = "Rocky";
 
-fn brand(theme: &ThemePalette) -> Div {
-    div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .gap(px(4.0))
-        .child(
-            div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .justify_center()
-                .w(px(BRAND_SLOT_W))
-                .h_full()
-                .child(img(mark()).size(px(BRAND_MARK_SIZE)).flex_none()),
-        )
-        .child(
+fn brand(theme: &ThemePalette, show_wordmark: bool) -> Div {
+    let mut row = div().flex().flex_none().items_center().gap(px(4.0)).child(
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .w(px(BRAND_SLOT_W))
+            .h_full()
+            .child(img(mark()).size(px(BRAND_MARK_SIZE)).flex_none()),
+    );
+    if show_wordmark {
+        row = row.child(
             div()
                 .text_size(px(13.5))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(theme.text_primary))
                 .child(BRAND_WORDMARK),
-        )
+        );
+    }
+    row
 }
 
 fn theme_toggle_icon(mode: ThemeMode) -> &'static str {
@@ -655,11 +661,11 @@ mod tests {
     }
 
     #[test]
-    fn title_bar_visibility_skips_empty_strip_on_native_titlebar_onboarding() {
-        // Native OS title bar (macOS, or Linux Decorations::Server): omit bar on Onboarding
-        // (`show_brand = false`) to avoid a double-titlebar gap, keep it on Workspace / Removed.
+    fn title_bar_visibility_omits_duplicate_bar_when_os_owns_native_titlebar() {
+        // Native OS title bar (macOS, or Linux Decorations::Server): omit outer bar on all views
+        // so the OS owns the single title, drag area, and window controls.
         assert!(!show_title_bar(false, false));
-        assert!(show_title_bar(true, false));
+        assert!(!show_title_bar(true, false));
         // Custom caption (Windows, or Linux Decorations::Client): always keep bar for drag
         // strip and window buttons.
         assert!(show_title_bar(false, true));

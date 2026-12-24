@@ -438,10 +438,14 @@ fn inactive_connection_never_sticks_on_loading_empty_msg() {
     ];
     let fresh = CardsModel::new();
     for conn in inactive {
-        assert_eq!(fresh.empty_msg_with_conn(conn), CardMsg::Empty, "{conn:?}");
+        assert_eq!(
+            fresh.empty_msg_with_conn(conn),
+            CardMsg::Disconnected,
+            "{conn:?}"
+        );
         assert_eq!(
             fresh.empty_msg_for_conn(None, conn),
-            CardMsg::Empty,
+            CardMsg::Disconnected,
             "{conn:?}"
         );
     }
@@ -459,7 +463,7 @@ fn inactive_connection_never_sticks_on_loading_empty_msg() {
     for conn in inactive {
         assert_eq!(
             mid_load.empty_msg_with_conn(conn),
-            CardMsg::Empty,
+            CardMsg::Disconnected,
             "{conn:?}"
         );
     }

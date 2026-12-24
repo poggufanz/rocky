@@ -1,40 +1,46 @@
 //! Plain text for Desk titles and agent quotes.
 
+use rocky_proto::cards::parse_prompt_envelope;
+
 use crate::i18n::{CardMsg, UiLang, card_text};
 
 pub(crate) const TITLE_MAX_CHARS: usize = 80;
 
 /// Makes a display title from a recorded prompt.
+///
+/// Deterministic pipeline (zero LLM): strip harness wrappers (`[T3 Code: ...]`,
+/// `[Orca: ...]`, XML envelopes) and generic role preambles via
+/// [`parse_prompt_envelope`], take the first sentence of the task body, then
+/// append a differentiating contextual anchor from the preamble (e.g.
+/// `(Rater 1)`, `Benchmark v9`) when the task body does not already carry it,
+/// so parallel sessions never produce identical duplicate titles.
 pub(crate) fn clean_display_title(text: &str, lang: UiLang) -> String {
-    const T3_PREFIX: &str = "[T3 Code: the agent in T3 thread \"";
-    const T3_SUFFIX: &str = "\" sent this message, not the user.]";
-    const INSTRUCTIONS_OPEN: &str = "<t3_code_instructions>";
-    const INSTRUCTIONS_CLOSE: &str = "</t3_code_instructions>";
-    const REQUEST_OPEN: &str = "<user_request>";
-    const REQUEST_CLOSE: &str = "</user_request>";
+    let parsed = parse_prompt_envelope(text);
+    let wrapped = !parsed.stripped_wrappers.is_empty();
+    let has_preamble = parsed.role_preamble.is_some();
 
-    let mut body = text.trim_start();
-    let mut wrapped = false;
-    loop {
-        let rest = if let Some(rest) = body.strip_prefix(T3_PREFIX) {
-            rest.split_once(T3_SUFFIX).map_or("", |(_, rest)| rest)
-        } else if let Some(rest) = body.strip_prefix(INSTRUCTIONS_OPEN) {
-            rest.split_once(INSTRUCTIONS_CLOSE)
-                .map_or("", |(_, rest)| rest)
-        } else if let Some(rest) = body.strip_prefix(REQUEST_OPEN) {
-            rest.split_once(REQUEST_CLOSE)
-                .map_or(rest, |(request, _)| request)
-        } else {
-            break;
-        };
-        wrapped = true;
-        body = rest.trim_start();
-    }
-    let mut lines = body.split(['\r', '\n']);
-    let normalized = std::iter::once(lines.next().unwrap_or_default())
-        .chain(
-            lines.take_while(|line| wrapped && !line.trim_start().starts_with(INSTRUCTIONS_OPEN)),
-        )
+    // Source text: the task body after preamble removal, falling back to the
+    // clean body, then to the preamble itself.
+    let source = if !parsed.task_body.trim().is_empty() {
+        parsed.task_body.as_str()
+    } else if !parsed.clean_body.trim().is_empty() {
+        parsed.clean_body.as_str()
+    } else {
+        parsed.role_preamble.as_deref().unwrap_or_default()
+    };
+
+    let first_sentence_only = wrapped || has_preamble;
+    let mut lines = source.split(['\r', '\n']);
+    let first_line = lines.next().unwrap_or_default();
+    let rest_lines: Vec<&str> = if first_sentence_only {
+        // Wrapped prompts may run on after the first line; the first sentence
+        // still ends the title. Trailing instruction blocks are already gone.
+        lines.collect()
+    } else {
+        Vec::new()
+    };
+    let normalized = std::iter::once(first_line)
+        .chain(rest_lines.iter().copied())
         .flat_map(|line| line.split(|c: char| c.is_whitespace() || c.is_control()))
         .filter(|word| !word.is_empty())
         .collect::<Vec<_>>()
@@ -52,14 +58,62 @@ pub(crate) fn clean_display_title(text: &str, lang: UiLang) -> String {
         return card_text(lang, &CardMsg::AgentSession);
     }
     // shortcut: punctuation before a space ends a sentence, refine if abbreviations need special handling.
-    if wrapped
+    if first_sentence_only
         && let Some((end, _)) = title
             .match_indices(['.', '!', '?'])
             .find(|(i, _)| title[i + 1..].starts_with(' '))
     {
         title = &title[..=end];
     }
-    truncate_title(title, TITLE_MAX_CHARS)
+    let anchor = parsed
+        .role_preamble
+        .as_deref()
+        .and_then(extract_contextual_anchor)
+        .filter(|anchor| !title.to_lowercase().contains(&anchor.to_lowercase()));
+    match anchor {
+        Some(anchor) => {
+            let budget = TITLE_MAX_CHARS.saturating_sub(anchor.chars().count() + 1);
+            let head = truncate_title(title, budget.max(1));
+            let head = head.trim_end_matches('…');
+            truncate_title(&format!("{head} {anchor}"), TITLE_MAX_CHARS)
+        }
+        None => truncate_title(title, TITLE_MAX_CHARS),
+    }
+}
+
+/// Extracts a differentiating anchor from a role preamble: a parenthesized
+/// group (`(Rater 1)`), a versioned label (`Benchmark v9`), or a rater-style
+/// identifier (`Rater 2`). Returns `None` for purely generic preambles.
+fn extract_contextual_anchor(preamble: &str) -> Option<String> {
+    if let Some(open) = preamble.find('(') {
+        let after = &preamble[open + 1..];
+        if let Some(close) = after.find(')') {
+            let inner = after[..close].trim();
+            if !inner.is_empty() && inner.chars().count() <= 24 && !inner.contains('(') {
+                return Some(format!("({inner})"));
+            }
+        }
+    }
+    let words: Vec<&str> = preamble.split_whitespace().collect();
+    for pair in words.windows(2) {
+        let [head, tail] = pair else { continue };
+        let head_clean = head.trim_matches(|c: char| !c.is_alphanumeric());
+        let tail_clean = tail.trim_matches(|c: char| !c.is_alphanumeric());
+        let is_version = tail_clean.len() >= 2
+            && tail_clean.starts_with(['v', 'V'])
+            && tail_clean[1..].chars().all(|c| c.is_ascii_digit())
+            && head_clean
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic());
+        let is_numbered_role = tail_clean.chars().all(|c| c.is_ascii_digit())
+            && !tail_clean.is_empty()
+            && head_clean.eq_ignore_ascii_case("rater");
+        if is_version || is_numbered_role {
+            return Some(format!("{head_clean} {tail_clean}"));
+        }
+    }
+    None
 }
 
 /// Keeps up to `max_chars` visual characters and appends an ellipsis when shortened.
@@ -98,7 +152,7 @@ fn truncate_title_with_urls(title: &str, max_chars: usize) -> String {
 
     for part in parts {
         match part {
-            TextPart::Plain(plain) => {
+            TextPart::Plain(plain) | TextPart::InlineCode(plain) => {
                 let len = plain.chars().count();
                 if used + len <= max_chars {
                     out.push_str(plain);
@@ -348,6 +402,43 @@ Fix checkout
     fn collapses_blank_lines_and_trims() {
         assert_eq!(plain_quote("\n\na\n\n\n\nb\n\n"), "a\n\nb");
         assert_eq!(plain_quote("- *"), "");
+    }
+
+    #[test]
+    fn role_preamble_is_stripped_and_anchor_differentiates_duplicate_titles() {
+        let rater1 =
+            "Act as the review sub-agent (Rater 1) for this task.\n\nAudit 20 proposed rules.";
+        let rater2 =
+            "Act as the review sub-agent (Rater 2) for this task.\n\nAudit 20 proposed rules.";
+        let t1 = clean_display_title(rater1, UiLang::En);
+        let t2 = clean_display_title(rater2, UiLang::En);
+        assert_eq!(t1, "Audit 20 proposed rules. (Rater 1)");
+        assert_eq!(t2, "Audit 20 proposed rules. (Rater 2)");
+        assert_ne!(t1, t2);
+
+        let generic = "Act as the review sub-agent for this task.\n\nAudit rules.";
+        assert_eq!(clean_display_title(generic, UiLang::En), "Audit rules.");
+
+        let versioned = "You are a careful reviewer for Benchmark v9.\n\nRun the suite.";
+        assert_eq!(
+            clean_display_title(versioned, UiLang::En),
+            "Run the suite. Benchmark v9"
+        );
+    }
+
+    #[test]
+    fn orca_block_and_t3_wrapper_are_stripped_from_title() {
+        let orca = "[Orca: your other chats active in the last 48 h, newest first.]\n<<<\n- chat-1: working\n>>>\nFix the flaky timeout.";
+        assert_eq!(
+            clean_display_title(orca, UiLang::En),
+            "Fix the flaky timeout."
+        );
+
+        let t3 = "[T3 Code: the agent in T3 thread \"abc\" sent this message, not the user.]\nCheck redact.ts for CRLF bypasses. Then run tests.";
+        assert_eq!(
+            clean_display_title(t3, UiLang::En),
+            "Check redact.ts for CRLF bypasses."
+        );
     }
 
     #[test]

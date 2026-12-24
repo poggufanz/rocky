@@ -514,23 +514,62 @@ pub(crate) fn format_symbol(symbol: Option<&BlockSymbol>) -> Option<String> {
     }
 }
 
-pub(crate) fn repo_name(card: &Card) -> Option<String> {
-    card.main_root
+/// Resolved card location for labels: git repo first, then the turn's working
+/// directory (`card.cwd`, or the first flow step's `cwd` on older JSONL cards
+/// recorded before `Card.cwd` existed). `None` only when the card carries no
+/// location at all; callers group those under "No repository" instead of
+/// repeating an "unknown repo" pill on every card.
+pub(crate) fn card_location(card: &Card) -> Option<(String, Option<String>, bool)> {
+    if let Some(name) = card
+        .main_root
         .as_deref()
         .and_then(root_last_segment)
         .or_else(|| root_last_segment(&card.root))
+    {
+        return Some((name, card_repo_locator(card), false));
+    }
+    let cwd = card_cwd_fallback(card)?;
+    let label = root_last_segment(&cwd)?;
+    Some((label, Some(cwd), true))
 }
 
-pub(crate) fn card_repo_locator(card: &Card) -> Option<String> {
-    card.main_root
+/// Working-directory fallback: `card.cwd` when present, else the first flow
+/// step's recorded `cwd` (older cards without `Card.cwd` still resolve).
+pub(crate) fn card_cwd_fallback(card: &Card) -> Option<String> {
+    card.cwd
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            card.flow
+                .iter()
+                .find_map(|step| step.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+                .map(str::to_string)
+        })
+}
+
+/// Display name for a card's location: git repo basename, else working-folder
+/// basename (`card.cwd` / flow `cwd` fallback), else `None`.
+pub(crate) fn repo_name(card: &Card) -> Option<String> {
+    card_location(card).map(|(label, _, _)| label)
+}
+
+/// Full locator for tooltips: git root when present, else the working
+/// directory fallback (so folder cards show a copyable full path).
+pub(crate) fn card_repo_locator(card: &Card) -> Option<String> {
+    // A bare drive root (`C:\`) names no folder: it is not a usable locator.
+    let git = card
+        .main_root
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && root_last_segment(s).is_some())
         .or_else(|| {
             let root = card.root.trim();
-            (!root.is_empty()).then_some(root)
+            (!root.is_empty() && root_last_segment(root).is_some()).then_some(root)
         })
-        .map(str::to_string)
+        .map(str::to_string);
+    git.or_else(|| card_cwd_fallback(card))
 }
 
 fn root_last_segment(root: &str) -> Option<String> {

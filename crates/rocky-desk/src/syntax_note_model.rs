@@ -1858,6 +1858,7 @@ mod tests {
                 title: "turn".to_string(),
                 project: Some("repo".to_string()),
                 project_locator: Some("/repo".to_string()),
+                project_is_folder: false,
                 status,
                 updated_ms: 1_000,
             },

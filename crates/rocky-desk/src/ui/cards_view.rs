@@ -12,7 +12,7 @@ use gpui::{
 use crate::cards_model::{ActivityGroups, ActivityId, ActivityRow, FileChip, StatusFilter};
 pub use crate::cards_nav::CardAction;
 use crate::clock::relative_time;
-use crate::i18n::{CardMsg, Msg, UiLang, card_text, tr, workspace_text};
+use crate::i18n::{CardMsg, UiLang, card_text, workspace_text};
 use crate::now_model::GraceState;
 use crate::search_input::SearchInput;
 use crate::syntax_glossary_model::SyntaxGlossaryModel;
@@ -20,7 +20,7 @@ use crate::syntax_note_model::SyntaxNoteModel;
 use crate::ui::harness::{HarnessKind, harness_icon_with_theme};
 use crate::ui::settings_kit as kit;
 use crate::ui::sidebar::{count_badge, filter_label, group_colors};
-use crate::ui::status::{dot_el, status_pill};
+use crate::ui::status::{dot_el, status_marker, status_pill};
 use crate::ui::syntax_note::live_syntax_note;
 use crate::ui::theme::{HairlineExt, ThemePalette};
 use crate::ui::tooltip::{
@@ -175,12 +175,18 @@ pub(crate) fn group_heading_el(
     count: usize,
 ) -> Stateful<Div> {
     let colors = group_colors(theme, group);
+    // Done is a muted soft-neutral checkmark, never the bright "live" dot.
+    let marker = match group {
+        StatusFilter::Done => status_marker(theme, rocky_proto::pipe::Status::Done),
+        StatusFilter::Failed => status_marker(theme, rocky_proto::pipe::Status::Failed),
+        _ => dot_el(colors.dot).into_any_element(),
+    };
     div()
         .id(SharedString::from(format!("activity-group:{group:?}")))
         .flex()
         .items_center()
         .gap_2()
-        .child(dot_el(colors.dot))
+        .child(marker)
         .child(
             div()
                 .text_size(px(12.0))
@@ -436,48 +442,54 @@ fn activity_card<T: 'static>(
             .or(Some(summary.project_id.0.as_str())),
         false,
     );
-    let repo_label = repo_display
-        .as_ref()
-        .map(|d| d.label.clone())
-        .unwrap_or_else(|| tr(lang, &Msg::UnknownRepo));
-    let repo_badge = div()
-        .id(SharedString::from(format!("card-repo:{row_id}")))
-        .flex()
-        .items_center()
-        .max_w_full()
-        .min_w_0()
-        .px(px(6.0))
-        .py(px(1.0))
-        .rounded(px(4.0))
-        .bg(rgb(theme.bg_sidebar))
-        .text_xs()
-        .text_color(rgb(theme.text_secondary))
-        .child(div().min_w_0().truncate().child(repo_label));
-    let repo_el = if let Some(target) = repo_display
-        .as_ref()
-        .and_then(|d| d.tooltip_target.as_deref())
-    {
-        let context = repo_display
-            .as_ref()
-            .map(|d| d.context_title.as_str())
-            .unwrap_or(target);
-        with_rocky_tooltip(
-            format!("card-repo:{row_id}:tooltip"),
-            TooltipPlacement::Top,
-            theme,
-            repo_tooltip_spec(context, Some(target), TooltipTone::Neutral, lang),
-            repo_badge,
-        )
-    } else {
-        repo_badge.into_any_element()
-    };
+    // No location at all (no git root, no cwd): render no repo pill on the
+    // card; the sidebar groups such cards under "No repository" instead of
+    // repeating "unknown repo" on every card.
+    let repo_el: Option<AnyElement> = repo_display.as_ref().map(|display| {
+        let mut repo_badge = div()
+            .id(SharedString::from(format!("card-repo:{row_id}")))
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .max_w_full()
+            .min_w_0()
+            .px(px(6.0))
+            .py(px(1.0))
+            .rounded(px(4.0))
+            .bg(rgb(theme.bg_sidebar))
+            .text_xs()
+            .text_color(rgb(theme.text_secondary));
+        if summary.project_is_folder {
+            repo_badge = repo_badge.child(
+                svg()
+                    .path("icons/folder.svg")
+                    .size(px(11.0))
+                    .flex_shrink_0()
+                    .text_color(rgb(theme.text_secondary)),
+            );
+        }
+        let repo_badge = repo_badge.child(div().min_w_0().truncate().child(display.label.clone()));
+        match display.tooltip_target.as_deref() {
+            Some(target) => with_rocky_tooltip(
+                format!("card-repo:{row_id}:tooltip"),
+                TooltipPlacement::Top,
+                theme,
+                repo_tooltip_spec(
+                    &display.context_title,
+                    Some(target),
+                    TooltipTone::Neutral,
+                    lang,
+                ),
+                repo_badge,
+            ),
+            None => repo_badge.into_any_element(),
+        }
+    });
 
-    let mut tags = div()
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .gap(px(6.0))
-        .child(repo_el);
+    let mut tags = div().flex().flex_wrap().items_center().gap(px(6.0));
+    if let Some(repo_el) = repo_el {
+        tags = tags.child(repo_el);
+    }
     for (i, chip) in row.files.iter().enumerate() {
         tags = tags.child(file_chip(theme, lang, row_id, i, chip));
     }
@@ -669,9 +681,9 @@ mod tests {
                 unselected_focus.border_color,
                 Some(Hsla::from(theme.focus_border))
             );
-            assert_eq!(
-                unselected_focus.box_shadow.as_slice(),
-                &[theme.focus_ring()]
+            assert!(
+                unselected_focus.box_shadow.is_empty(),
+                "unselected focus uses crisp border without interior-bleeding box shadow"
             );
 
             let mut selected = activity_row_shell(theme, "selected", true);
@@ -697,10 +709,7 @@ mod tests {
                 selected_focus.background,
                 Some(Fill::from(Hsla::from(rgba(theme.bg_frost))))
             );
-            assert_eq!(
-                selected_focus.box_shadow.as_slice(),
-                &[theme.card_shadow(), theme.focus_ring()]
-            );
+            assert_eq!(selected_focus.box_shadow.as_slice(), &[theme.card_shadow()]);
         }
     }
 

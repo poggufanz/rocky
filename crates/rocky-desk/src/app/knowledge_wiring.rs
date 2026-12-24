@@ -86,6 +86,10 @@ impl DeskView {
                 self.request_knowledge_query();
                 cx.notify();
             }
+            KnowledgeUiAction::Reconnect => {
+                self.knowledge.dismiss_error();
+                self.reconnect(cx);
+            }
             KnowledgeUiAction::LoadMore => {
                 if self.ctl.outbox.is_none() {
                     self.knowledge.set_not_connected();
@@ -140,6 +144,16 @@ impl DeskView {
             }
             KnowledgeUiAction::DismissError => {
                 self.knowledge.dismiss_error();
+                self.detail_revision = self.detail_revision.wrapping_add(1);
+                cx.notify();
+            }
+            KnowledgeUiAction::ToggleAttempts => {
+                self.knowledge.toggle_attempts();
+                self.detail_revision = self.detail_revision.wrapping_add(1);
+                cx.notify();
+            }
+            KnowledgeUiAction::ToggleRawSignature => {
+                self.knowledge.toggle_raw_signature();
                 self.detail_revision = self.detail_revision.wrapping_add(1);
                 cx.notify();
             }

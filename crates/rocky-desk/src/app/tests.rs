@@ -1064,8 +1064,10 @@ fn build_test_desk_view(dir: &tempfile::TempDir, cx: &mut gpui::App) -> DeskView
         search_debounce: Debounce::default(),
         search_focus: window::search_focus_handle(cx),
         activity_scroll: Default::default(),
+        rail_scroll: Default::default(),
         sidebar_scroll: Default::default(),
         timeline_scroll: Default::default(),
+        settings_scroll: Default::default(),
         onboarding_scroll: Default::default(),
         last_onboarding_nav: None,
         last_timeline_nav: None,
@@ -1102,6 +1104,10 @@ fn build_test_desk_view(dir: &tempfile::TempDir, cx: &mut gpui::App) -> DeskView
         os_theme: ThemeMode::Dark,
         theme_mode: ThemeMode::Dark,
         theme_path: dir.path().join("theme"),
+        lang_pref: rocky_proto::settings::Lang::Auto,
+        lang_path: dir.path().join("lang"),
+        whats_new_state: crate::whats_new::WhatsNewState::default(),
+        whats_new_path: dir.path().join("whats-new.json"),
         flow_hover: None,
         atlas: Default::default(),
         last_viewport_size: None,
@@ -1116,6 +1122,7 @@ fn build_test_desk_view(dir: &tempfile::TempDir, cx: &mut gpui::App) -> DeskView
         atlas_copied_until: None,
         removed_copied_until: None,
         modal_focus: cx.focus_handle().tab_stop(false),
+        return_focus: None,
         root_focus: cx.focus_handle().tab_index(-1).tab_stop(false),
         keyboard_nav: false,
         window_visible: true,
@@ -1477,7 +1484,7 @@ fn open_onboarding_resets_scroll_offset_after_reopen() {
     ignore = "GPUI 0.2.2 Linux headless backend has no windows; covered by Windows CI"
 )]
 fn onboarding_rendered_buttons_dispatch_distinct_outcomes_on_click() {
-    use crate::onboarding_view::{OnboardingStep, PlanFailure, Stage, TourTab};
+    use crate::onboarding_view::{OnboardingStep, PlanFailure, Stage};
     use crate::requests::{Outcome, RequestKind};
     use gpui::{
         AnyWindowHandle, AppContext, Bounds, ClickEvent, Modifiers, MouseButton, MouseClickEvent,
@@ -1770,16 +1777,16 @@ fn onboarding_rendered_buttons_dispatch_distinct_outcomes_on_click() {
         },
     );
 
-    // 7. Tour tab clicks freely switch tabs without linear locking.
+    // 7. Guided Tour Next button advances the tour step locally without daemon writes.
     run_fresh_click(
         move |desk| {
             desk.onboarding
                 .open_reopen(OnboardingStep::Tour, 1, View::Agents);
             desk.onboarding.on_plan(&[], &[], true, None, &[]);
         },
-        "onboarding-focus:tour-tab-syntax",
+        "onboarding-focus:tour-next",
         |desk, sent| {
-            assert_eq!(desk.onboarding.tour_tab, TourTab::LiveSyntaxNotes);
+            assert_eq!(desk.onboarding.tour.step, 1);
             assert_eq!(desk.ctl.view, View::Onboarding);
             assert!(sent.is_empty());
         },

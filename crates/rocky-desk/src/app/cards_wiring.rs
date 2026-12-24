@@ -198,6 +198,34 @@ impl DeskView {
                     cx.notify();
                 }
             }
+            CardAction::TogglePrompt => {
+                if let Some(detail) = self.card_detail.as_mut() {
+                    detail.toggle_prompt();
+                    self.detail_revision = self.detail_revision.wrapping_add(1);
+                    cx.notify();
+                }
+            }
+            CardAction::TogglePromptWrappers => {
+                if let Some(detail) = self.card_detail.as_mut() {
+                    detail.toggle_wrappers();
+                    self.detail_revision = self.detail_revision.wrapping_add(1);
+                    cx.notify();
+                }
+            }
+            CardAction::ToggleLivePrompt => {
+                if let Some(live) = self.live_detail.as_mut() {
+                    live.toggle_prompt();
+                    self.detail_revision = self.detail_revision.wrapping_add(1);
+                    cx.notify();
+                }
+            }
+            CardAction::ToggleLiveWrappers => {
+                if let Some(live) = self.live_detail.as_mut() {
+                    live.toggle_wrappers();
+                    self.detail_revision = self.detail_revision.wrapping_add(1);
+                    cx.notify();
+                }
+            }
         }
     }
 

@@ -5,6 +5,7 @@ pub mod block_diff;
 pub mod card_detail;
 pub mod cards_view;
 pub mod desk_settings;
+pub mod disclosure;
 pub mod flow_view;
 pub mod harness;
 pub mod harness_modal;

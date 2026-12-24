@@ -3,16 +3,16 @@
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, ClickEvent, Context, Div, FontWeight, MouseButton, SharedString, Window, deferred,
-    div, px, rgb, svg,
+    AnyElement, ClickEvent, Context, Div, FocusHandle, FontWeight, MouseButton, ScrollHandle,
+    SharedString, Stateful, Window, div, px, rgb, svg,
 };
 use rocky_proto::pipe::Status;
 
 use crate::cards_model::TooltipLine;
 use crate::i18n::{InboxMsg, Msg, SetupMsg, UiLang, inbox_text, tr};
 use crate::ui::motion;
-use crate::ui::sidebar::{OnWorkspaceAction, WorkspaceAction};
-use crate::ui::theme::{HairlineExt, ThemePalette};
+use crate::ui::sidebar::{OnWorkspaceAction, SidebarNavigation, WorkspaceAction};
+use crate::ui::theme::{HairlineExt, ThemeMode, ThemePalette};
 use crate::ui::title_bar::Tab;
 use crate::ui::tooltip::{
     TooltipPlacement, TooltipSpec, TooltipTone, mono_font, with_rocky_tooltip,
@@ -43,6 +43,7 @@ pub enum RailItem {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HelpPopoverAction {
     OpenSetupCheck,
+    OpenTour,
     OpenWhatsNew,
     ToggleShortcuts,
     Close,
@@ -159,10 +160,15 @@ struct RailButton {
     tooltip: Vec<TooltipLine>,
 }
 
+/// Focus-and-bounds reveal tracker for the scrollable far-left rail.
+pub(crate) type RailNavigation = SidebarNavigation;
+
 fn rail_button<T: 'static>(
     theme: &'static ThemePalette,
     spec: RailButton,
+    window: &mut Window,
     cx: &mut Context<T>,
+    nav: &mut RailNavigation,
     on: OnWorkspaceAction<T>,
 ) -> Div {
     let id = rail_id(spec.item);
@@ -171,9 +177,12 @@ fn rail_button<T: 'static>(
     } else {
         theme.text_secondary
     };
+    let (index, focus_handle) =
+        nav.register_keyed(SharedString::from(format!("rail-focus:{id}")), window, cx);
     let mut btn = div()
         .id(SharedString::from(id))
         .tab_index(0)
+        .track_focus(&focus_handle)
         .relative()
         .flex()
         .items_center()
@@ -187,6 +196,7 @@ fn rail_button<T: 'static>(
         })
         .cursor_pointer()
         .hover(|s| s.bg(rgb(theme.bg_surface_hover)))
+        .active(|s| s.bg(rgb(theme.bg_surface_active)))
         .focus(|s| theme.focus_style(s))
         .child(
             svg()
@@ -254,6 +264,7 @@ fn rail_button<T: 'static>(
         .w_full()
         .h(px(ITEM_SIZE))
         .flex()
+        .flex_none()
         .items_center()
         .justify_center()
         .child(btn);
@@ -271,26 +282,104 @@ fn rail_button<T: 'static>(
             SharedString::from(format!("rail-active-bar:{id}")),
         ));
     }
-    slot
+    nav.capture_item(index, true, slot)
 }
 
-/// Renders the far-left shell rail with top navigation and bottom utility controls.
-#[allow(clippy::too_many_arguments)]
-pub fn rail<T: 'static>(
+fn rail_theme_button<T: 'static>(
     theme: &'static ThemePalette,
     lang: UiLang,
+    mode: ThemeMode,
+    window: &mut Window,
+    cx: &mut Context<T>,
+    nav: &mut RailNavigation,
+    on: OnWorkspaceAction<T>,
+) -> Div {
+    let (icon_path, msg) = match mode {
+        ThemeMode::Dark => ("icons/sun.svg", Msg::UseLightTheme),
+        ThemeMode::Light => ("icons/moon.svg", Msg::UseDarkTheme),
+    };
+    let (index, focus_handle) =
+        nav.register_keyed(SharedString::from("rail-focus:rail-theme"), window, cx);
+    let btn = div()
+        .id("rail-theme")
+        .tab_index(0)
+        .track_focus(&focus_handle)
+        .relative()
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(ITEM_SIZE))
+        .rounded(px(8.0))
+        .border_hairline()
+        .border_color(gpui::transparent_black())
+        .cursor_pointer()
+        .hover(|s| s.bg(rgb(theme.bg_surface_hover)))
+        .active(|s| s.bg(rgb(theme.bg_surface_active)))
+        .focus(|s| theme.focus_style(s))
+        .on_click(cx.listener(move |this, _, window, cx| {
+            on(this, WorkspaceAction::ToggleTheme, window, cx);
+        }))
+        .child(
+            svg()
+                .path(icon_path)
+                .size(px(ICON_SIZE))
+                .flex_shrink_0()
+                .text_color(rgb(theme.text_secondary)),
+        );
+    let label = TooltipLine::text(format!("{} (t)", tr(lang, &msg)));
+    let btn = with_rocky_tooltip(
+        "tooltip:rail-theme",
+        TooltipPlacement::Right,
+        theme,
+        TooltipSpec::from_lines(vec![label]),
+        btn,
+    );
+    let slot = div()
+        .relative()
+        .w_full()
+        .h(px(ITEM_SIZE))
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .child(btn);
+    nav.capture_item(index, true, slot)
+}
+
+/// Renders the scrollable far-left shell rail with top navigation and bottom utility controls.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn rail<T: 'static>(
+    theme: &'static ThemePalette,
+    lang: UiLang,
+    mode: ThemeMode,
     tab: Tab,
     badge: Option<Status>,
     activity_inbox_count: u32,
     summary: String,
     connections_open: bool,
     help_open: bool,
+    show_theme_toggle: bool,
+    scroll: &ScrollHandle,
+    window: &mut Window,
     cx: &mut Context<T>,
     on: OnWorkspaceAction<T>,
-) -> Div {
+) -> (Stateful<Div>, RailNavigation) {
     let active = rail_active(tab);
-    let mut top = div().flex().flex_col().items_center().w_full().gap(px(4.0));
-    let mut bottom = div().flex().flex_col().items_center().w_full().gap(px(4.0));
+    let mut nav = RailNavigation::default();
+    let mut top = div()
+        .flex()
+        .flex_col()
+        .flex_none()
+        .items_center()
+        .w_full()
+        .gap(px(4.0));
+    let mut bottom = div()
+        .flex()
+        .flex_col()
+        .flex_none()
+        .items_center()
+        .w_full()
+        .gap(px(4.0));
     for item in rail_items() {
         let item_badge = match item {
             RailItem::Activity => activity_badge(activity_inbox_count, 0),
@@ -307,28 +396,40 @@ pub fn rail<T: 'static>(
                 badge: item_badge,
                 tooltip: rail_tooltip_lines(item, lang, item_badge, &summary, activity_inbox_count),
             },
+            window,
             cx,
+            &mut nav,
             on,
         );
         match item {
             RailItem::Activity | RailItem::Timeline | RailItem::Knowledge => top = top.child(row),
             RailItem::Connections | RailItem::Help | RailItem::Settings => {
+                if item == RailItem::Help && show_theme_toggle {
+                    bottom = bottom.child(rail_theme_button(
+                        theme, lang, mode, window, cx, &mut nav, on,
+                    ));
+                }
                 bottom = bottom.child(row)
             }
         }
     }
-    div()
+    let rail_el = div()
+        .id("workspace-rail")
         .flex()
         .flex_col()
         .flex_none()
         .items_center()
         .w(px(RAIL_W))
         .h_full()
+        .min_h_0()
+        .overflow_y_scroll()
+        .track_scroll(scroll)
         .py(px(8.0))
         .bg(rgb(theme.bg_shell))
         .child(top)
-        .child(div().flex_1())
-        .child(bottom)
+        .child(div().flex_1().min_h(px(8.0)))
+        .child(bottom);
+    (rail_el, nav)
 }
 
 /// Compact inline keyboard shortcut reference rows shown inside the Help popover.
@@ -385,11 +486,13 @@ pub fn help_popover<T: 'static>(
     theme: &'static ThemePalette,
     lang: UiLang,
     shortcuts_open: bool,
+    modal_focus: &FocusHandle,
     cx: &mut Context<T>,
     on: OnHelpAction<T>,
 ) -> AnyElement {
     let mut panel = div()
         .id("rail-help-popover")
+        .track_focus(modal_focus)
         .occlude()
         .absolute()
         .left(px(RAIL_W + 6.0))
@@ -409,9 +512,18 @@ pub fn help_popover<T: 'static>(
         }))
         .child(popover_menu_row(
             theme,
-            "help-item-setup-tour",
-            tr(lang, &Msg::Setup(SetupMsg::HelpSetupCheckTour)),
+            "help-item-setup-check",
+            tr(lang, &Msg::Setup(SetupMsg::OnboardingTabVerify)),
             HelpPopoverAction::OpenSetupCheck,
+            false,
+            cx,
+            on,
+        ))
+        .child(popover_menu_row(
+            theme,
+            "help-item-tour",
+            crate::i18n::workspace_text(lang, "Take the tour", "Ikuti tur").to_string(),
+            HelpPopoverAction::OpenTour,
             false,
             cx,
             on,
@@ -434,6 +546,45 @@ pub fn help_popover<T: 'static>(
             cx,
             on,
         ));
+
+    panel = panel.child(
+        div()
+            .mt(px(2.0))
+            .pt(px(6.0))
+            .border_t_hairline()
+            .border_color(theme.border_subtle)
+            .child(
+                div()
+                    .id("help-version-whats-new")
+                    .tab_index(0)
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px(px(10.0))
+                    .py(px(4.0))
+                    .rounded(px(6.0))
+                    .border_hairline()
+                    .border_color(gpui::transparent_black())
+                    .text_size(px(11.5))
+                    .text_color(rgb(theme.text_secondary))
+                    .cursor_pointer()
+                    .hover(|s| {
+                        s.bg(rgb(theme.bg_surface_hover))
+                            .text_color(rgb(theme.text_primary))
+                    })
+                    .focus(|s| theme.focus_style(s))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        on(this, HelpPopoverAction::OpenWhatsNew, window, cx);
+                    }))
+                    .child(format!("Rocky v{}", env!("CARGO_PKG_VERSION")))
+                    .child(crate::i18n::workspace_text(
+                        lang,
+                        "Release notes",
+                        "Catatan rilis",
+                    )),
+            ),
+    );
 
     if shortcuts_open {
         let mut list = div()
@@ -480,8 +631,7 @@ pub fn help_popover<T: 'static>(
         panel = panel.child(list);
     }
 
-    let animated = motion::popover_enter(panel, SharedString::from("rail-help-popover-enter"));
-    deferred(animated).with_priority(2).into_any_element()
+    motion::popover_enter(panel, SharedString::from("rail-help-popover-enter")).into_any_element()
 }
 
 #[cfg(test)]

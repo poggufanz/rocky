@@ -63,33 +63,6 @@ fn workspace_review_approval_routes_the_codex_trust_note() {
 }
 
 #[test]
-fn workspace_review_harness_version_projection_names_the_daemon_limit() {
-    let rows = harness_rows(
-        &[
-            plan_target("codex", TargetState::Ok),
-            plan_target(SHELL_HARNESS, TargetState::Ok),
-        ],
-        &[],
-        &SetupHealth::default(),
-        &crate::clock::utc_hhmm,
-    );
-    let codex = rows.iter().find(|row| row.harness == "codex").unwrap();
-    assert_eq!(
-        codex.version_notice(UiLang::En),
-        Some("Not reported by daemon")
-    );
-    assert_eq!(
-        codex.version_notice(UiLang::Id),
-        Some("Tidak dilaporkan oleh daemon")
-    );
-    let shell = rows
-        .iter()
-        .find(|row| row.harness == SHELL_HARNESS)
-        .unwrap();
-    assert_eq!(shell.version_notice(UiLang::En), None);
-}
-
-#[test]
 fn workspace_picker_groups_live_harnesses_with_their_own_notes() {
     let mut targets = (0..27)
         .map(|n| live(&format!("harness-{n}"), TargetState::Ok, None))
@@ -364,6 +337,150 @@ fn missing_worktree_offers_delete() {
     let mut model = SetupSettings::default();
     model.ask_purge("C:/work/gone");
     assert_eq!(model.purge_asked(), Some("C:/work/gone"));
+}
+
+#[test]
+fn repo_rows_group_by_capture_status_in_attention_order() {
+    let capture = |root: &str, state: CaptureState| CaptureHealth {
+        root: root.into(),
+        state,
+        last_reconcile_ms: None,
+        error: (state == CaptureState::Failed).then(|| "Git could not list the files.".into()),
+    };
+    let repos = [
+        repo("C:/work/ok", RepoDecisionState::Allowed, 0),
+        repo("C:/work/bad", RepoDecisionState::Allowed, 0),
+        repo("C:/work/part", RepoDecisionState::Allowed, 0),
+        repo("C:/work/poll", RepoDecisionState::Allowed, 0),
+        repo("C:/work/idle", RepoDecisionState::Declined, 0),
+    ];
+    let health = [
+        capture("C:/work/ok", CaptureState::Ok),
+        capture("C:/work/bad", CaptureState::Failed),
+        capture("C:/work/part", CaptureState::Partial),
+        capture("C:/work/poll", CaptureState::Polling),
+    ];
+    let rows = repo_rows(&repos, &[], &health);
+    let groups = group_repo_rows(rows);
+    let order: Vec<RepoCategory> = groups.iter().map(|(c, _)| *c).collect();
+    assert_eq!(
+        order,
+        vec![
+            RepoCategory::Failed,
+            RepoCategory::Partial,
+            RepoCategory::Capturing,
+            RepoCategory::Other
+        ]
+    );
+    assert_eq!(groups[0].1[0].main, "C:/work/bad");
+    // The per-repo capture error survives grouping for the affected row.
+    assert_eq!(
+        groups[0].1[0].capture_error.as_deref(),
+        Some("Git could not list the files.")
+    );
+    assert_eq!(groups[1].1[0].main, "C:/work/part");
+    assert_eq!(groups[2].1[0].main, "C:/work/ok");
+    // Polling and declined have no dedicated category: they share Other, in
+    // input order.
+    let other: Vec<&str> = groups[3].1.iter().map(|r| r.main.as_str()).collect();
+    assert_eq!(other, vec!["C:/work/poll", "C:/work/idle"]);
+
+    // Empty input yields no categories at all.
+    assert!(group_repo_rows(Vec::new()).is_empty());
+    // A single-status list renders exactly one category.
+    let only_idle = repo_rows(
+        &[repo("C:/work/x", RepoDecisionState::Declined, 0)],
+        &[],
+        &[],
+    );
+    let groups = group_repo_rows(only_idle);
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].0, RepoCategory::Other);
+
+    // Category labels are sentence-cased in both languages.
+    assert_eq!(
+        repo_category_label(UiLang::En, RepoCategory::Failed),
+        "Capture failed"
+    );
+    assert_eq!(
+        repo_category_label(UiLang::En, RepoCategory::Partial),
+        "Capture is partial"
+    );
+    assert_eq!(
+        repo_category_label(UiLang::En, RepoCategory::Capturing),
+        "Capturing"
+    );
+    assert_eq!(
+        repo_category_label(UiLang::En, RepoCategory::Other),
+        "Other"
+    );
+    assert_eq!(
+        repo_category_label(UiLang::Id, RepoCategory::Failed),
+        "Capture gagal"
+    );
+    assert_eq!(
+        repo_category_label(UiLang::Id, RepoCategory::Capturing),
+        "Merekam"
+    );
+    assert_eq!(
+        repo_category_label(UiLang::Id, RepoCategory::Other),
+        "Lainnya"
+    );
+}
+
+#[test]
+fn worktree_disclosure_defaults_collapsed_and_toggles_per_repo() {
+    let mut entry = repo("C:/work/app", RepoDecisionState::Allowed, 0);
+    entry.worktrees = vec![
+        WorktreeEntry {
+            root: "C:/work/app-wt1".into(),
+            bytes: 2_097_152,
+            exists: true,
+        },
+        WorktreeEntry {
+            root: "C:/work/app-wt2".into(),
+            bytes: 524_288,
+            exists: true,
+        },
+    ];
+    let rows = repo_rows(&[entry], &[], &[]);
+    assert_eq!(rows[0].worktree_bytes_total(), 2_097_152 + 524_288);
+
+    let mut model = SetupSettings::default();
+    assert!(!model.worktrees_expanded("C:/work/app"));
+    model.toggle_worktrees("C:/work/app");
+    assert!(model.worktrees_expanded("C:/work/app"));
+    // Expanding one repo never affects another.
+    assert!(!model.worktrees_expanded("C:/work/other"));
+    model.toggle_worktrees("C:/work/other");
+    assert!(model.worktrees_expanded("C:/work/app"));
+    assert!(model.worktrees_expanded("C:/work/other"));
+    model.toggle_worktrees("C:/work/app");
+    assert!(!model.worktrees_expanded("C:/work/app"));
+    assert!(model.worktrees_expanded("C:/work/other"));
+}
+
+#[test]
+fn repo_categories_start_expanded_except_other_and_toggle_independently() {
+    let mut model = SetupSettings::default();
+    // Defaults: Failed, Partial, and Capturing expanded; Other collapsed.
+    assert!(model.repo_category_expanded(RepoCategory::Failed));
+    assert!(model.repo_category_expanded(RepoCategory::Partial));
+    assert!(model.repo_category_expanded(RepoCategory::Capturing));
+    assert!(!model.repo_category_expanded(RepoCategory::Other));
+
+    model.toggle_repo_category(RepoCategory::Other);
+    assert!(model.repo_category_expanded(RepoCategory::Other));
+    assert!(model.repo_category_expanded(RepoCategory::Failed));
+
+    model.toggle_repo_category(RepoCategory::Failed);
+    assert!(!model.repo_category_expanded(RepoCategory::Failed));
+    assert!(model.repo_category_expanded(RepoCategory::Partial));
+    assert!(model.repo_category_expanded(RepoCategory::Capturing));
+    assert!(model.repo_category_expanded(RepoCategory::Other));
+
+    model.toggle_repo_category(RepoCategory::Failed);
+    assert!(model.repo_category_expanded(RepoCategory::Failed));
 }
 
 #[test]
@@ -689,8 +806,88 @@ fn harness_names_read_like_the_tools() {
     assert_eq!(harness_name("codex"), "Codex");
     assert_eq!(harness_name("copilot-cli"), "Copilot CLI");
     assert_eq!(harness_name("gemini-cli"), "Gemini CLI");
-    assert_eq!(harness_name("opencode"), "opencode");
+    assert_eq!(harness_name("cursor"), "Cursor");
+    assert_eq!(harness_name("antigravity"), "Antigravity");
+    assert_eq!(harness_name("vscode"), "VS Code Local");
+    assert_eq!(harness_name("opencode"), "OpenCode");
+    assert_eq!(harness_name("pi"), "Pi");
+    assert_eq!(harness_name("omp"), "OMP");
+    assert_eq!(harness_name("generic"), "Generic CLI");
+    assert_eq!(harness_name("shell"), "Shell hook");
+    assert_eq!(harness_name(""), "Agent");
+    // A tool Rocky has never seen keeps its own id.
     assert_eq!(harness_name("new-tool"), "new-tool");
+}
+
+#[test]
+fn disconnect_needs_its_own_confirmation() {
+    let mut setup = SetupSettings::default();
+    assert!(!setup.confirm_disconnect("codex"));
+    setup.ask_disconnect("codex");
+    assert_eq!(setup.disconnect_asked(), Some("codex"));
+    assert!(!setup.confirm_disconnect("cursor"));
+    assert_eq!(setup.disconnect_asked(), Some("codex"));
+    setup.cancel_disconnect();
+    assert_eq!(setup.disconnect_asked(), None);
+    assert!(!setup.confirm_disconnect("codex"));
+    setup.ask_disconnect(SHELL_HARNESS);
+    assert!(setup.confirm_disconnect(SHELL_HARNESS));
+    assert_eq!(setup.disconnect_asked(), None);
+}
+
+#[test]
+fn banner_digest_tracks_identity_pending_and_error() {
+    use rocky_proto::pipe::PendingRepo;
+
+    let repo = |main: &str| PendingRepo {
+        key: main.to_string(),
+        main: main.to_string(),
+        name: "demo".to_string(),
+    };
+    let pending = vec![repo("/work/a")];
+    let model = SetupSettings::default();
+    let requests = Requests::default();
+    let base = repo_banner_digest(&pending, &requests, &model);
+    assert_eq!(base, repo_banner_digest(&pending, &requests, &model));
+
+    // Same count, different repository: the banner text changes.
+    let other = vec![repo("/work/b")];
+    assert_ne!(base, repo_banner_digest(&other, &requests, &model));
+
+    // An in-flight decision switches a button to its working label.
+    let mut allowing = Requests::default();
+    allowing.start(RequestKind::RepoAllow("/work/a".into()), 1, 0);
+    assert_ne!(base, repo_banner_digest(&pending, &allowing, &model));
+    let mut declining = Requests::default();
+    declining.start(RequestKind::RepoDecline("/work/a".into()), 2, 0);
+    assert_ne!(base, repo_banner_digest(&pending, &declining, &model));
+    assert_ne!(
+        repo_banner_digest(&pending, &allowing, &model),
+        repo_banner_digest(&pending, &declining, &model)
+    );
+
+    // An error line appears under the banner and changes with its text.
+    let mut with_error = SetupSettings::default();
+    with_error.show_error(Control::Repo("/work/a".into()), "daemon refused".into());
+    assert_ne!(base, repo_banner_digest(&pending, &requests, &with_error));
+    let mut other_error = SetupSettings::default();
+    other_error.show_error(Control::Repo("/work/a".into()), "checker busy".into());
+    assert_ne!(
+        repo_banner_digest(&pending, &requests, &with_error),
+        repo_banner_digest(&pending, &requests, &other_error)
+    );
+
+    // An unrelated harness request does not move the repo digest.
+    let mut harness_req = Requests::default();
+    harness_req.start(RequestKind::HarnessOn("codex".into()), 3, 0);
+    assert_eq!(base, repo_banner_digest(&pending, &harness_req, &model));
+
+    // No pending repos has its own stable digest.
+    assert_eq!(
+        repo_banner_digest(&[], &requests, &model),
+        repo_banner_digest(&[], &requests, &model)
+    );
+    assert_ne!(base, repo_banner_digest(&[], &requests, &model));
 }
 
 #[test]

@@ -21,7 +21,7 @@ use crate::i18n::{InboxMsg, Msg, UiLang, inbox_text, tr, workspace_text};
 use crate::theme_pref::ThemePreference;
 use crate::ui::harness::{HarnessKind, harness_icon_with_theme, session_badge_tooltip};
 use crate::ui::settings_kit as kit;
-use crate::ui::status::dot_el;
+use crate::ui::status::{dot_el, status_marker};
 use crate::ui::theme::{HairlineExt, StatusColors, ThemeMode, ThemePalette};
 use crate::ui::title_bar::Tab;
 use crate::ui::tooltip::{
@@ -707,7 +707,17 @@ fn inbox_shortcut_row<T: 'static>(
     } else {
         theme.text_secondary
     };
-    let tooltip_lines = if data.inbox_count > 0 {
+    let unverified = data.conn.is_inactive() && data.inbox_count == 0;
+    let tooltip_lines = if unverified {
+        vec![
+            TooltipLine::text(inbox_text(data.lang, &InboxMsg::NeedsAttention)),
+            TooltipLine::text(workspace_text(
+                data.lang,
+                "Local service isn't connected",
+                "Layanan lokal belum terhubung",
+            )),
+        ]
+    } else if data.inbox_count > 0 {
         vec![TooltipLine::text(inbox_shortcut_label(
             data.lang,
             data.inbox_count,
@@ -723,18 +733,20 @@ fn inbox_shortcut_row<T: 'static>(
     } else {
         TooltipTone::Neutral
     });
-    let row = sidebar_row(theme, "workspace-inbox-focus", selected)
+    let mut row = sidebar_row(theme, "workspace-inbox-focus", selected)
         .track_focus(&focus)
         .child(dot_el(dot_color))
         .child(row_text(
             theme,
             inbox_text(data.lang, &InboxMsg::NeedsAttention),
             selected,
-        ))
-        .child(count_badge(theme, count_fg, data.inbox_count as usize))
-        .on_click(cx.listener(move |this, _, window, cx| {
-            on(this, WorkspaceAction::InboxFocus, window, cx);
-        }));
+        ));
+    if !unverified {
+        row = row.child(count_badge(theme, count_fg, data.inbox_count as usize));
+    }
+    let row = row.on_click(cx.listener(move |this, _, window, cx| {
+        on(this, WorkspaceAction::InboxFocus, window, cx);
+    }));
     nav.capture_row(
         index,
         live_tooltip_spec("workspace-inbox-focus:tooltip", theme, tooltip, row),
@@ -1040,7 +1052,7 @@ fn timeline_sections<T: 'static>(
                                 .h(px(EARLIER_ROW_STRIDE - 2.0))
                                 .child(harness_icon_with_theme(theme, &kind, px(14.0)))
                                 .child(row_text(theme, short_title, is_selected))
-                                .child(dot_el(theme.status_colors(session.status).dot))
+                                .child(status_marker(theme, session.status))
                                 .on_click(move |_, window, cx| {
                                     let _ = entity.update(cx, |this, cx| {
                                         on(
@@ -1132,7 +1144,7 @@ fn repo_row<T: 'static>(
     let name = repo_display
         .as_ref()
         .map(|d| d.label.clone())
-        .unwrap_or_else(|| tr(data.lang, &Msg::UnknownRepo));
+        .unwrap_or_else(|| tr(data.lang, &Msg::NoRepository));
     let context_name = repo_display
         .as_ref()
         .map(|d| d.context_title.as_str())
@@ -1154,7 +1166,7 @@ fn repo_row<T: 'static>(
     );
     let row = sidebar_row(theme, row_id, selected)
         .track_focus(&focus)
-        .child(dot_el(theme.status_colors(project.status).dot))
+        .child(status_marker(theme, project.status))
         .child(row_text(theme, name, selected))
         .child(
             div()
@@ -1197,7 +1209,7 @@ fn agent_row<T: 'static>(
         .track_focus(&focus)
         .child(harness_icon_with_theme(theme, &kind, px(14.0)))
         .child(row_text(theme, short_title, selected))
-        .child(dot_el(theme.status_colors(session.status).dot))
+        .child(status_marker(theme, session.status))
         .on_click(cx.listener(move |this, _, window, cx| {
             on(
                 this,
@@ -1282,7 +1294,7 @@ fn timeline_session_row<T: 'static>(
         .track_focus(&focus)
         .child(harness_icon_with_theme(theme, &kind, px(14.0)))
         .child(row_text(theme, short_title, is_selected))
-        .child(dot_el(theme.status_colors(session.status).dot))
+        .child(status_marker(theme, session.status))
         .on_click(cx.listener(move |this, _, window, cx| {
             on(
                 this,
@@ -1419,6 +1431,14 @@ pub(crate) fn group_color(theme: &ThemePalette, filter: StatusFilter) -> u32 {
     group_colors(theme, filter).fg
 }
 
+pub(crate) fn filter_count_color(theme: &ThemePalette, filter: StatusFilter, count: usize) -> u32 {
+    if count == 0 || filter == StatusFilter::All {
+        theme.text_secondary
+    } else {
+        group_color(theme, filter)
+    }
+}
+
 pub(crate) fn status_filters<T: 'static>(
     theme: &ThemePalette,
     lang: UiLang,
@@ -1428,28 +1448,66 @@ pub(crate) fn status_filters<T: 'static>(
     cx: &mut Context<T>,
     on: OnWorkspaceAction<T>,
 ) -> Div {
-    let mut filters = div().flex().gap_1();
-    filters = if column {
-        filters.flex_col()
+    let mut tray = div()
+        .flex()
+        .gap(px(2.0))
+        .p(px(2.0))
+        .rounded(px(7.0))
+        .bg(rgb(theme.bg_surface_hover))
+        .max_w_full();
+    tray = if column {
+        tray.flex_col()
     } else {
-        filters.flex_wrap()
+        tray.items_center().flex_wrap()
     };
     for (filter, count) in groups.counts() {
-        filters = filters.child(
-            control(
-                theme,
-                format!("status-filter:{filter:?}"),
-                selected == Some(filter),
-            )
-            .justify_between()
+        let is_selected = selected == Some(filter);
+        let mut item = div()
+            .id(SharedString::from(format!("status-filter:{filter:?}")))
+            .tab_index(0)
+            .flex()
+            .items_center()
+            .when(column, |el| el.justify_between())
+            .gap(px(5.0))
+            .min_w_0()
+            .min_h(px(24.0))
+            .px(px(8.0))
+            .py(px(2.0))
+            .rounded(px(5.0))
+            .border_hairline()
+            .text_size(px(12.0))
+            .whitespace_nowrap()
+            .focus(|s| theme.focus_style(s))
             .child(filter_label(lang, filter))
-            .child(count_badge(theme, group_color(theme, filter), count))
-            .on_click(cx.listener(move |this, _, window, cx| {
-                on(this, WorkspaceAction::Filter(filter), window, cx);
-            })),
-        );
+            .child(
+                div()
+                    .flex_none()
+                    .font_family(mono_font())
+                    .font_weight(FontWeight::NORMAL)
+                    .text_size(px(11.0))
+                    .text_color(rgb(filter_count_color(theme, filter, count)))
+                    .child(count.to_string()),
+            );
+        item = if is_selected {
+            item.bg(rgb(theme.bg_selected))
+                .border_color(theme.border_control_rest)
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(theme.text_primary))
+        } else {
+            item.border_color(gpui::transparent_black())
+                .text_color(rgb(theme.text_secondary))
+                .cursor_pointer()
+                .hover(|s| {
+                    s.bg(rgb(theme.bg_surface))
+                        .text_color(rgb(theme.text_primary))
+                })
+                .active(|s| s.bg(rgb(theme.bg_surface_active)))
+        };
+        tray = tray.child(item.on_click(cx.listener(move |this, _, window, cx| {
+            on(this, WorkspaceAction::Filter(filter), window, cx);
+        })));
     }
-    filters
+    tray
 }
 
 pub(crate) fn count_badge(theme: &ThemePalette, color: u32, count: usize) -> Div {
@@ -1892,6 +1950,31 @@ mod tests {
                 theme.status_failed.fg
             );
             assert_eq!(group_color(theme, StatusFilter::Done), theme.status_done.fg);
+            // Zero counts stay calm neutral; non-zero status counts use semantic tint.
+            for filter in [
+                StatusFilter::All,
+                StatusFilter::Live,
+                StatusFilter::Failed,
+                StatusFilter::Done,
+            ] {
+                assert_eq!(filter_count_color(theme, filter, 0), theme.text_secondary);
+            }
+            assert_eq!(
+                filter_count_color(theme, StatusFilter::All, 3),
+                theme.text_secondary
+            );
+            assert_eq!(
+                filter_count_color(theme, StatusFilter::Live, 2),
+                theme.status_running.fg
+            );
+            assert_eq!(
+                filter_count_color(theme, StatusFilter::Failed, 1),
+                theme.status_failed.fg
+            );
+            assert_eq!(
+                filter_count_color(theme, StatusFilter::Done, 4),
+                theme.status_done.fg
+            );
         }
     }
 

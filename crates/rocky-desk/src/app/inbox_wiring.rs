@@ -176,6 +176,61 @@ impl DeskView {
                 }
                 cx.notify();
             }
+            InboxUiAction::RetireAskSingle { item_id } => {
+                self.attention.ask_retire_single(&item_id);
+                cx.notify();
+            }
+            InboxUiAction::RetireAskBatch => {
+                self.attention.ask_retire_batch();
+                cx.notify();
+            }
+            InboxUiAction::RetireCancel => {
+                self.attention.cancel_retire_ask();
+                cx.notify();
+            }
+            InboxUiAction::RetireConfirmSingle {
+                item_id,
+                lane,
+                repo_key,
+            } => {
+                if self.attention.confirm_retire_single(&item_id) {
+                    if self.ctl.outbox.is_none() {
+                        self.attention.set_not_connected();
+                    } else {
+                        let id = self.next_id();
+                        if let Some(msg) = self.attention.start_single_act(
+                            id,
+                            item_id,
+                            lane,
+                            rocky_proto::inbox::InboxAction::Retire,
+                            None,
+                            repo_key,
+                            now_ms(),
+                        ) {
+                            let _ = self.send_inbox_msg_or_error(msg);
+                            self.detail_revision = self.detail_revision.wrapping_add(1);
+                        }
+                    }
+                }
+                cx.notify();
+            }
+            InboxUiAction::RetireConfirmBatch => {
+                if self.attention.confirm_retire_batch() {
+                    if self.ctl.outbox.is_none() {
+                        self.attention.set_not_connected();
+                    } else {
+                        let id = self.next_id();
+                        if let Some(msg) = self.attention.start_batch_act(
+                            id,
+                            rocky_proto::inbox::InboxAction::Retire,
+                            now_ms(),
+                        ) {
+                            let _ = self.send_inbox_msg_or_error(msg);
+                        }
+                    }
+                }
+                cx.notify();
+            }
             InboxUiAction::RetryLast => {
                 if self.ctl.outbox.is_none() {
                     self.attention.set_not_connected();
@@ -188,6 +243,10 @@ impl DeskView {
                     self.detail_revision = self.detail_revision.wrapping_add(1);
                 }
                 cx.notify();
+            }
+            InboxUiAction::Reconnect => {
+                self.attention.dismiss_error();
+                self.reconnect(cx);
             }
             InboxUiAction::DismissError => {
                 self.attention.dismiss_error();

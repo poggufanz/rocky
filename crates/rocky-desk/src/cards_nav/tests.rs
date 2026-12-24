@@ -117,7 +117,7 @@ fn assert_selected_turn_handoff(saved_first: bool) {
     let pending = live.as_ref().unwrap();
     assert!(pending.activity_id(&linger, 2_100).is_none());
     let displayed = pending.detail(&model, UiLang::En, 2_100).unwrap();
-    assert_eq!(displayed.prompt, "Selected turn A");
+    assert_eq!(displayed.prompt_clean, "Selected turn A");
     assert_eq!(displayed.grace, Some(GraceState::JustFinished));
     assert_eq!(displayed.steps.unwrap()[0].0, 1_650);
     assert!(!pending.is_visible(&model, 2_100 + crate::now_model::DEAD_HARNESS_LINGER_MS));

@@ -168,12 +168,13 @@ pub fn pulse_bar(theme: &'static ThemePalette, lang: UiLang, pulse: &Pulse) -> D
         },
     )
     .flex_1()
-    .min_w(px(48.0))
+    .min_w_0()
     .h(px(SPARK_H));
 
     let inner = div()
         .id("activity-pulse-bar")
         .size_full()
+        .overflow_hidden()
         .flex()
         .items_center()
         .gap(px(12.0))

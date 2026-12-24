@@ -68,7 +68,13 @@ pub enum KnowledgeUiAction {
         repo_key: Option<String>,
     },
     CloseInspector,
+    Reconnect,
     DismissError,
+    /// Expands or collapses the attempt timeline (always collapsed by default
+    /// for every attempt count, per owner decision 2026-12-09).
+    ToggleAttempts,
+    /// Expands or collapses the Raw / Signature drawer (collapsed by default).
+    ToggleRawSignature,
 }
 
 /// Recoverable error surfaced in the Knowledge Explorer list or inspector.
@@ -144,6 +150,10 @@ pub struct KnowledgeModel {
     pending_detail: Option<PendingDetail>,
     pending_action: Option<PendingAction>,
     ui_revision: u64,
+    /// Attempt timeline disclosure for the open detail (default collapsed).
+    attempts_expanded: bool,
+    /// Raw / Signature disclosure for the open detail (default collapsed).
+    raw_expanded: bool,
 }
 
 impl Default for KnowledgeModel {
@@ -168,6 +178,8 @@ impl Default for KnowledgeModel {
             pending_detail: None,
             pending_action: None,
             ui_revision: 0,
+            attempts_expanded: false,
+            raw_expanded: false,
         }
     }
 }
@@ -348,6 +360,30 @@ impl KnowledgeModel {
         self.detail = KnowledgeDetailState::Empty;
         self.pending_detail = None;
         self.action_error = None;
+        self.attempts_expanded = false;
+        self.raw_expanded = false;
+        self.bump();
+    }
+
+    /// Whether the attempt timeline disclosure is open for the current detail.
+    pub fn attempts_expanded(&self) -> bool {
+        self.attempts_expanded
+    }
+
+    /// Flips the attempt timeline disclosure.
+    pub fn toggle_attempts(&mut self) {
+        self.attempts_expanded = !self.attempts_expanded;
+        self.bump();
+    }
+
+    /// Whether the Raw / Signature disclosure is open for the current detail.
+    pub fn raw_expanded(&self) -> bool {
+        self.raw_expanded
+    }
+
+    /// Flips the Raw / Signature disclosure.
+    pub fn toggle_raw_signature(&mut self) {
+        self.raw_expanded = !self.raw_expanded;
         self.bump();
     }
 
@@ -430,6 +466,8 @@ impl KnowledgeModel {
         self.selected_id = Some(item_id.clone());
         self.detail = KnowledgeDetailState::Loading(item_id.clone());
         self.action_error = None;
+        self.attempts_expanded = false;
+        self.raw_expanded = false;
         self.pending_detail = Some(PendingDetail {
             id,
             item_id: item_id.clone(),

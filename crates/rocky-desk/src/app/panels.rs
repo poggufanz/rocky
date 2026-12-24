@@ -2,7 +2,6 @@
 
 use gpui::prelude::*;
 use gpui::{AnyElement, Context, Div, SharedString, Window, div, px, rgb};
-use rocky_proto::settings::Lang;
 use rocky_proto::translate::TranslatePair;
 
 use super::DeskView;
@@ -36,10 +35,18 @@ impl DeskView {
             return;
         }
         if modal == HarnessModal::Closed {
-            self.root_focus.focus(window);
+            self.setup.cancel_disconnect();
+            if let Some(prev) = self.return_focus.take() {
+                prev.focus(window);
+            } else {
+                self.root_focus.focus(window);
+            }
         } else {
             if self.harness_modal == HarnessModal::Closed {
+                self.return_focus = window.focused(cx);
                 self.start_request(RequestKind::Plan);
+            } else {
+                self.setup.cancel_disconnect();
             }
             self.modal_focus.focus(window);
         }
@@ -113,6 +120,7 @@ impl DeskView {
             theme,
             HarnessPanel {
                 lang,
+                conn: self.ctl.model.conn(),
                 detail,
                 model: &self.setup,
                 requests: &self.requests,
@@ -129,6 +137,11 @@ impl DeskView {
             HarnessModal::Detail(id) => format!("connections:{id}"),
             _ => "connections".to_string(),
         };
+        let top_inset = if self.last_caption_mode.has_custom_caption() {
+            crate::ui::title_bar::TITLE_BAR_H
+        } else {
+            0.0
+        };
         card_modal(
             theme,
             lang,
@@ -136,6 +149,7 @@ impl DeskView {
             leading,
             body,
             &self.modal_focus,
+            top_inset,
             cx,
             Self::close_harness_modal,
         )
@@ -211,30 +225,20 @@ impl DeskView {
         let settings = self.ctl.model.settings().cloned();
         let mut panel = div().flex().flex_col().gap_2();
         if !editable {
-            panel = panel.child(kit::note_line(theme, tr(lang, &Msg::SettingsReadOnly)));
+            panel = panel.child(kit::note_line(
+                theme,
+                workspace_text(
+                    lang,
+                    "Service-dependent settings below are read-only while disconnected. Theme and language stay editable locally.",
+                    "Pengaturan yang bergantung pada layanan di bawah ini hanya-baca saat terputus. Tema dan bahasa tetap bisa diubah secara lokal.",
+                )
+                .to_string(),
+            ));
         }
         let Some(settings) = settings else {
             return panel;
         };
 
-        let mut langs: Vec<AnyElement> = Vec::new();
-        for (value, label) in [
-            (Lang::Auto, Msg::LangAuto),
-            (Lang::En, Msg::LangEn),
-            (Lang::Id, Msg::LangId),
-        ] {
-            langs.push(
-                kit::segment(
-                    theme,
-                    SharedString::from(format!("lang:{value:?}")),
-                    tr(lang, &label),
-                    settings.lang == value,
-                    editable,
-                    cx.listener(move |this, _, _, _| this.choose_lang(value)),
-                )
-                .into_any_element(),
-            );
-        }
         let switch = |this_setting: SettingId, note: Option<String>, cx: &mut Context<Self>| {
             kit::toggle_row(
                 theme,
@@ -248,13 +252,6 @@ impl DeskView {
             .into_any_element()
         };
         let mut general: Vec<AnyElement> = vec![
-            kit::row(
-                theme,
-                setup(SetupMsg::SettingsLanguage),
-                Some(setup(SetupMsg::SettingsLanguageNote)),
-                Some(kit::segments(theme, langs).into_any_element()),
-            )
-            .into_any_element(),
             self.translate_settings_row(lang, editable, settings.translate_quotes, cx),
             switch(SettingId::SyntaxNotesInDiff, None, cx),
             switch(SettingId::SyntaxNotesLive, None, cx),

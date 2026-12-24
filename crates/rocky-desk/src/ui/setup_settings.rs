@@ -5,15 +5,18 @@ use std::collections::HashMap;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, ClickEvent, Context, Div, IntoElement, SharedString, Stateful, div, px, rgb,
+    AnyElement, ClickEvent, Context, Div, FontWeight, IntoElement, SharedString, Stateful, div, px,
+    rgb, svg,
 };
 use rocky_proto::pipe::Health;
 
 use crate::i18n::{Msg, SetupMsg, UiLang, tr, workspace_text};
 use crate::requests::Requests;
 use crate::setup_settings::{
-    Control, RemoveFlow, RepoRow, SetupSettings, Tone, UNINSTALL_COMMAND, home_short, repo_rows,
+    Control, RemoveFlow, RepoCategory, RepoRow, SetupSettings, Tone, UNINSTALL_COMMAND, format_mib,
+    group_repo_rows, home_short, repo_category, repo_category_label, repo_rows,
 };
+use crate::ui::disclosure::disclosure_toggle;
 use crate::ui::onboarding::propose_rule_note;
 use crate::ui::settings_kit::{self as kit, Weight};
 use crate::ui::theme::{HairlineExt, ThemePalette};
@@ -41,12 +44,22 @@ pub enum SettingsAction {
         enabled: bool,
     },
     OpenSetupGuide,
+    OpenTour,
+    Reconnect,
     Reinstall,
     RepoAllow(String),
     RepoRevoke(String),
+    /// Expands or collapses one repo's worktree list (collapsed by default).
+    ToggleWorktrees(String),
+    /// Expands or collapses one repo status category strip.
+    ToggleRepoCategory(RepoCategory),
     PurgeAsk(String),
     PurgeConfirm(String),
     PurgeCancel,
+    /// Inline confirmation before disconnecting one harness (or the shell hook).
+    HarnessDisconnectAsk(String),
+    HarnessDisconnectConfirm(String),
+    HarnessDisconnectCancel,
     RemoveAsk,
     RemoveCancel,
     RemoveConfirm,
@@ -176,19 +189,19 @@ fn purge_parts<T: 'static>(c: &Ctx<'_, T>, root: &str, name: &str, cx: &mut Cont
             ))
             .child(weighted_button(
                 c.theme,
-                format!("purge:{root}-yes"),
-                text(c.lang, SetupMsg::DeleteConfirm),
-                (Weight::Danger, true),
-                SettingsAction::PurgeConfirm(root.to_string()),
+                format!("purge:{root}-no"),
+                text(c.lang, SetupMsg::DeleteCancel),
+                (Weight::Normal, true),
+                SettingsAction::PurgeCancel,
                 cx,
                 c.on_action,
             ))
             .child(weighted_button(
                 c.theme,
-                format!("purge:{root}-no"),
-                text(c.lang, SetupMsg::DeleteCancel),
-                (Weight::Quiet, true),
-                SettingsAction::PurgeCancel,
+                format!("purge:{root}-yes"),
+                text(c.lang, SetupMsg::DeleteConfirm),
+                (Weight::DangerConfirm, true),
+                SettingsAction::PurgeConfirm(root.to_string()),
                 cx,
                 c.on_action,
             ));
@@ -223,7 +236,80 @@ fn purge_parts<T: 'static>(c: &Ctx<'_, T>, root: &str, name: &str, cx: &mut Cont
     }
 }
 
-fn repo_row<T: 'static>(c: &Ctx<'_, T>, row: &RepoRow, cx: &mut Context<T>) -> AnyElement {
+/// Category strip above one status group: a full-width subtle surface bar
+/// (no border box) holding, left-aligned, a small tone-tinted status icon,
+/// the localized sentence-case label (the text carries the meaning, never
+/// color or icon alone), a plain muted count, and a trailing chevron.
+/// Clicking anywhere on the bar toggles the category.
+fn repo_category_bar<T: 'static>(
+    theme: &'static ThemePalette,
+    lang: UiLang,
+    category: RepoCategory,
+    count: usize,
+    expanded: bool,
+    cx: &mut Context<T>,
+    on_action: OnAction<T>,
+) -> Stateful<Div> {
+    let (icon_path, icon_color) = match category {
+        RepoCategory::Failed => ("icons/x.svg", theme.status_failed.fg),
+        RepoCategory::Partial => ("icons/activity.svg", theme.status_attention.fg),
+        RepoCategory::Capturing => ("icons/signal.svg", theme.status_running.fg),
+        RepoCategory::Other => ("icons/shield.svg", theme.text_secondary),
+    };
+    let chevron = if expanded { "\u{25be}" } else { "\u{25b8}" };
+    div()
+        .id(SharedString::from(format!("repo-category:{category:?}")))
+        .tab_index(0)
+        .flex()
+        .items_center()
+        .gap(px(7.0))
+        .min_h(px(30.0))
+        .px(px(9.0))
+        .py(px(4.0))
+        .rounded(px(7.0))
+        .bg(rgb(theme.bg_elevated))
+        .cursor_pointer()
+        .hover(|s| s.bg(rgb(theme.bg_surface_hover)))
+        .focus(|s| theme.focus_style(s))
+        .child(
+            svg()
+                .path(icon_path)
+                .size(px(14.0))
+                .flex_shrink_0()
+                .text_color(rgb(icon_color)),
+        )
+        .child(
+            div()
+                .text_size(px(12.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(theme.text_secondary))
+                .child(repo_category_label(lang, category)),
+        )
+        .child(
+            div()
+                .flex_none()
+                .text_size(px(12.5))
+                .text_color(rgb(theme.text_secondary))
+                .child(count.to_string()),
+        )
+        .child(
+            div()
+                .flex_none()
+                .text_size(px(10.0))
+                .text_color(rgb(theme.text_secondary))
+                .child(chevron),
+        )
+        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            on_action(this, SettingsAction::ToggleRepoCategory(category), cx)
+        }))
+}
+
+fn repo_row<T: 'static>(
+    c: &Ctx<'_, T>,
+    row: &RepoRow,
+    idx: usize,
+    cx: &mut Context<T>,
+) -> AnyElement {
     let control = Control::Repo(row.main.clone());
     let busy = control.busy(c.requests);
     let buttons = row.buttons();
@@ -233,11 +319,11 @@ fn repo_row<T: 'static>(c: &Ctx<'_, T>, row: &RepoRow, cx: &mut Context<T>) -> A
         .as_ref()
         .map(|d| d.label.clone())
         .unwrap_or_else(|| row.name.clone());
-    let repo_head = name_with_chip(
-        c.theme,
-        short_name.clone(),
-        Some((tr(c.lang, status), row.tone)),
-    );
+    // The category header already names Failed/Partial/Capturing, so those
+    // rows drop their redundant status chip; the mixed Other category keeps
+    // its per-repo chip (starting, polling, undecided, declined…).
+    let chip = (repo_category(row) == RepoCategory::Other).then(|| (tr(c.lang, status), row.tone));
+    let repo_head = name_with_chip(c.theme, short_name.clone(), chip);
     let repo_head_el =
         if let Some(target) = display.as_ref().and_then(|d| d.tooltip_target.as_deref()) {
             with_rocky_tooltip(
@@ -342,13 +428,43 @@ fn repo_row<T: 'static>(c: &Ctx<'_, T>, row: &RepoRow, cx: &mut Context<T>) -> A
             label = label.child(below);
         }
     }
+    // Worktrees sit behind a collapsed-by-default disclosure (shared helper);
+    // the collapsed label carries the count and combined size. A repo with
+    // no worktrees renders no disclosure row at all.
+    let worktrees_open = c.model.worktrees_expanded(&row.main);
+    if !row.worktrees.is_empty() {
+        let total_bytes = row.worktree_bytes_total();
+        let size = if total_bytes > 0 {
+            format_mib(total_bytes)
+        } else {
+            String::new()
+        };
+        let main_root = row.main.clone();
+        let on_action = c.on_action;
+        label = label.child(disclosure_toggle(
+            c.theme,
+            SharedString::from(format!("repo-worktrees:{}", row.main)),
+            worktrees_open,
+            text(
+                c.lang,
+                SetupMsg::WorktreesSummary {
+                    n: row.worktrees.len(),
+                    size,
+                },
+            ),
+            None,
+            cx.listener(move |this, _: &ClickEvent, _, cx| {
+                on_action(this, SettingsAction::ToggleWorktrees(main_root.clone()), cx)
+            }),
+        ));
+    }
     let mut wt_counts: HashMap<String, usize> = HashMap::new();
     for wt in &row.worktrees {
         if let Some(key) = worktree_basename_key(&wt.root) {
             *wt_counts.entry(key).or_default() += 1;
         }
     }
-    for (wt_idx, wt) in row.worktrees.iter().enumerate() {
+    for (wt_idx, wt) in row.worktrees.iter().enumerate().filter(|_| worktrees_open) {
         let duplicate = worktree_basename_key(&wt.root)
             .and_then(|k| wt_counts.get(&k).copied())
             .is_some_and(|n| n > 1);
@@ -408,7 +524,34 @@ fn repo_row<T: 'static>(c: &Ctx<'_, T>, row: &RepoRow, cx: &mut Context<T>) -> A
         }
         label = label.child(line);
     }
-    kit::row(c.theme, label, None, Some(actions.into_any_element())).into_any_element()
+    // Same shell as `kit::row`, but top-aligned: the action buttons stay
+    // pinned to the first line instead of floating mid-row on tall rows
+    // (errors, purge questions, expanded worktrees). Rows sit in a clean
+    // open list (no enclosing card box) with a soft rounded hover tint.
+    div()
+        .id(SharedString::from(format!(
+            "settings-repo-row:{idx}:{}",
+            row.main
+        )))
+        .flex()
+        .flex_wrap()
+        .items_start()
+        .gap(px(12.0))
+        .px(px(14.0))
+        .py(px(10.0))
+        .rounded(px(8.0))
+        .hover(|s| s.bg(rgb(c.theme.bg_surface_hover)))
+        .child(div().flex().flex_1().min_w_0().child(label))
+        .child(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(6.0))
+                .pt(px(2.0))
+                .child(actions),
+        )
+        .into_any_element()
 }
 
 fn remove_section<T: 'static>(c: &Ctx<'_, T>, cx: &mut Context<T>) -> Div {
@@ -437,22 +580,23 @@ fn remove_section<T: 'static>(c: &Ctx<'_, T>, cx: &mut Context<T>) -> Div {
             Some(
                 div()
                     .flex()
-                    .gap(px(4.0))
+                    .flex_wrap()
+                    .gap(px(6.0))
                     .child(weighted_button(
                         c.theme,
-                        "remove-yes".to_string(),
-                        text(c.lang, SetupMsg::RemoveConfirm),
-                        (Weight::Danger, true),
-                        SettingsAction::RemoveConfirm,
+                        "remove-no".to_string(),
+                        text(c.lang, SetupMsg::RemoveCancel),
+                        (Weight::Normal, true),
+                        SettingsAction::RemoveCancel,
                         cx,
                         c.on_action,
                     ))
                     .child(weighted_button(
                         c.theme,
-                        "remove-no".to_string(),
-                        text(c.lang, SetupMsg::RemoveCancel),
-                        (Weight::Quiet, true),
-                        SettingsAction::RemoveCancel,
+                        "remove-yes".to_string(),
+                        text(c.lang, SetupMsg::RemoveConfirm),
+                        (Weight::DangerConfirm, true),
+                        SettingsAction::RemoveConfirm,
                         cx,
                         c.on_action,
                     ))
@@ -502,6 +646,7 @@ pub fn setup_sections<T: 'static>(
     model: &SetupSettings,
     requests: &Requests,
     health: &Health,
+    connected: bool,
     home: Option<&str>,
     lang: UiLang,
     on_action: OnAction<T>,
@@ -521,25 +666,49 @@ pub fn setup_sections<T: 'static>(
     let propose_busy = Control::ProposeRule.busy(requests);
     let propose_on = health.setup.propose_rule_enabled;
     let propose_override = health.setup.propose_rule_env_override;
-    let propose_enabled = propose_override.is_none() && !propose_busy;
+    let propose_enabled = connected && propose_override.is_none() && !propose_busy;
     let propose_next = !propose_on;
-    let mut propose_block = div().flex().flex_col().child(kit::toggle_row(
-        theme,
-        SharedString::from("setting:propose_rule"),
-        text(lang, SetupMsg::OnboardingProposeRuleLabel),
-        Some(propose_rule_note(lang, propose_override)),
-        propose_on,
-        propose_enabled,
-        cx.listener(move |this, _: &ClickEvent, _, cx| {
-            on_action(
-                this,
-                SettingsAction::ProposeRule {
-                    enabled: propose_next,
-                },
-                cx,
-            );
-        }),
-    ));
+    let mut propose_block = if connected {
+        div().flex().flex_col().child(kit::toggle_row(
+            theme,
+            SharedString::from("setting:propose_rule"),
+            text(lang, SetupMsg::OnboardingProposeRuleLabel),
+            Some(propose_rule_note(lang, propose_override)),
+            propose_on,
+            propose_enabled,
+            cx.listener(move |this, _: &ClickEvent, _, cx| {
+                on_action(
+                    this,
+                    SettingsAction::ProposeRule {
+                        enabled: propose_next,
+                    },
+                    cx,
+                );
+            }),
+        ))
+    } else {
+        // Never draw an unknown service-backed switch as OFF while disconnected.
+        div().flex().flex_col().child(kit::row(
+            theme,
+            text(lang, SetupMsg::OnboardingProposeRuleLabel),
+            Some(
+                workspace_text(
+                    lang,
+                    "Unavailable while the local service isn't connected.",
+                    "Belum diketahui saat layanan lokal belum terhubung.",
+                )
+                .to_string(),
+            ),
+            Some(
+                kit::chip(
+                    theme,
+                    workspace_text(lang, "Unknown", "Belum diketahui").to_string(),
+                    Tone::Neutral,
+                )
+                .into_any_element(),
+            ),
+        ))
+    };
     if let Some(error) = model.error(&Control::ProposeRule) {
         propose_block = propose_block.child(
             div()
@@ -553,16 +722,30 @@ pub fn setup_sections<T: 'static>(
         text(lang, SetupMsg::SettingsSetupGuide),
         Some(text(lang, SetupMsg::SettingsSetupGuideNote)),
         Some(
-            action_button(
-                theme,
-                "settings-setup-guide".to_string(),
-                text(lang, SetupMsg::SettingsSetupGuideOpen),
-                true,
-                SettingsAction::OpenSetupGuide,
-                cx,
-                on_action,
-            )
-            .into_any_element(),
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.0))
+                .child(action_button(
+                    theme,
+                    "settings-replay-tour".to_string(),
+                    workspace_text(lang, "Replay tour", "Ulangi tur").to_string(),
+                    true,
+                    SettingsAction::OpenTour,
+                    cx,
+                    on_action,
+                ))
+                .child(action_button(
+                    theme,
+                    "settings-setup-guide".to_string(),
+                    text(lang, SetupMsg::SettingsSetupGuideOpen),
+                    true,
+                    SettingsAction::OpenSetupGuide,
+                    cx,
+                    on_action,
+                ))
+                .into_any_element(),
         ),
     );
     out = out.child(kit::group(
@@ -574,15 +757,37 @@ pub fn setup_sections<T: 'static>(
     ));
 
     let repos = repo_rows(model.repos(), model.pending(), &health.capture);
-    if !repos.is_empty() {
-        let rows: Vec<AnyElement> = repos.iter().map(|r| repo_row(&c, r, cx)).collect();
-        out = out
-            .child(kit::section(
-                theme,
-                text(lang, SetupMsg::SettingsRepos),
-                Some(text(lang, SetupMsg::SettingsReposNote)),
-            ))
-            .child(kit::group(theme, rows));
+    let repo_groups = group_repo_rows(repos);
+    if !repo_groups.is_empty() {
+        out = out.child(kit::section(
+            theme,
+            text(lang, SetupMsg::SettingsRepos),
+            Some(text(lang, SetupMsg::SettingsReposNote)),
+        ));
+        for (category, rows) in &repo_groups {
+            let expanded = model.repo_category_expanded(*category);
+            let mut block = div()
+                .flex()
+                .flex_col()
+                .gap(px(3.0))
+                .child(repo_category_bar(
+                    theme,
+                    lang,
+                    *category,
+                    rows.len(),
+                    expanded,
+                    cx,
+                    on_action,
+                ));
+            if expanded {
+                let mut list = div().flex().flex_col().gap(px(2.0));
+                for (idx, r) in rows.iter().enumerate() {
+                    list = list.child(repo_row(&c, r, idx, cx));
+                }
+                block = block.child(list);
+            }
+            out = out.child(block);
+        }
     }
     for (idx, note) in model.notes().iter().enumerate() {
         out = out.child(inline_url_or_path_text(

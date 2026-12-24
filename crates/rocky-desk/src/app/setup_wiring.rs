@@ -68,12 +68,40 @@ impl DeskView {
                 self.open_onboarding_reopen(crate::onboarding_view::OnboardingStep::Verify, cx);
                 return;
             }
+            SettingsAction::OpenTour => {
+                self.open_onboarding_reopen(crate::onboarding_view::OnboardingStep::Tour, cx);
+                return;
+            }
+            SettingsAction::Reconnect => {
+                self.reconnect(cx);
+                return;
+            }
             SettingsAction::Reinstall => self.start_control(Control::Reinstall, RequestKind::Apply),
             SettingsAction::RepoAllow(root) => {
                 self.start_control(Control::Repo(root.clone()), RequestKind::RepoAllow(root));
             }
             SettingsAction::RepoRevoke(root) => {
                 self.start_control(Control::Repo(root.clone()), RequestKind::RepoDecline(root));
+            }
+            SettingsAction::ToggleWorktrees(root) => {
+                self.setup.toggle_worktrees(&root);
+            }
+            SettingsAction::ToggleRepoCategory(category) => {
+                self.setup.toggle_repo_category(category);
+            }
+            SettingsAction::HarnessDisconnectAsk(harness) => self.setup.ask_disconnect(&harness),
+            SettingsAction::HarnessDisconnectCancel => self.setup.cancel_disconnect(),
+            SettingsAction::HarnessDisconnectConfirm(harness) => {
+                if self.setup.confirm_disconnect(&harness) {
+                    if harness == crate::setup_settings::SHELL_HARNESS {
+                        self.start_control(Control::Shell, RequestKind::ShellOff);
+                    } else {
+                        self.start_control(
+                            Control::Harness(harness.clone()),
+                            RequestKind::HarnessOff(harness),
+                        );
+                    }
+                }
             }
             SettingsAction::PurgeAsk(root) => self.setup.ask_purge(&root),
             SettingsAction::PurgeCancel => self.setup.cancel_purge(),
@@ -223,6 +251,7 @@ impl DeskView {
             &self.setup,
             &self.requests,
             self.ctl.model.health(),
+            self.ctl.model.editable(),
             self.home_dir.as_deref(),
             self.ctl.ui_lang,
             Self::handle_setup_action,

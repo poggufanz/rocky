@@ -12,7 +12,6 @@ use crate::i18n::{CardMsg, UiLang, card_text};
 use crate::ui::motion;
 use crate::ui::settings_kit::one_line;
 use crate::ui::theme::{HairlineExt, ThemePalette};
-use crate::ui::title_bar::TITLE_BAR_H;
 
 /// A 35% black overlay separates the page from the modal.
 const SCRIM: u32 = 0x00000059;
@@ -42,6 +41,7 @@ pub fn card_modal<T: 'static>(
     leading: AnyElement,
     body: impl IntoElement,
     focus: &FocusHandle,
+    top_inset: f32,
     cx: &mut Context<T>,
     on_close: OnClose<T>,
 ) -> Stateful<Div> {
@@ -118,10 +118,10 @@ pub fn card_modal<T: 'static>(
 
     div()
         .id(SharedString::from("modal-layer"))
-        // Starts under the title bar: the caption buttons and drag area stay
-        // live while a card is open.
+        // Starts under the custom title bar when present (0 when OS owns the title bar)
+        // so caption buttons and drag area stay live while a modal is open.
         .absolute()
-        .top(px(TITLE_BAR_H))
+        .top(px(top_inset))
         .left_0()
         .right_0()
         .bottom_0()

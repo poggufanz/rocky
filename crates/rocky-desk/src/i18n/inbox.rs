@@ -43,6 +43,10 @@ pub enum InboxMsg {
     BatchAccept { n: usize },
     BatchRetire { n: usize },
     BatchNotUseful { n: usize },
+    RetireSingleAsk,
+    RetireBatchAsk { n: usize },
+    RetireConfirm,
+    Cancel,
     Retry,
     Dismiss,
     ActionFailed { reason: String },
@@ -126,6 +130,10 @@ pub(super) fn inbox_samples() -> Vec<InboxMsg> {
         InboxMsg::BatchAccept { n: 2 },
         InboxMsg::BatchRetire { n: 2 },
         InboxMsg::BatchNotUseful { n: 2 },
+        InboxMsg::RetireSingleAsk,
+        InboxMsg::RetireBatchAsk { n: 2 },
+        InboxMsg::RetireConfirm,
+        InboxMsg::Cancel,
         InboxMsg::Retry,
         InboxMsg::Dismiss,
         InboxMsg::ActionFailed {
@@ -215,6 +223,12 @@ pub fn inbox_en(m: &InboxMsg) -> String {
         InboxMsg::BatchAccept { n } => format!("Accept ({n})"),
         InboxMsg::BatchRetire { n } => format!("Retire ({n})"),
         InboxMsg::BatchNotUseful { n } => format!("Not useful ({n})"),
+        InboxMsg::RetireSingleAsk => "Retire this rule? It will stop applying.".to_string(),
+        InboxMsg::RetireBatchAsk { n } => {
+            format!("Retire {n} selected rules? They will stop applying.")
+        }
+        InboxMsg::RetireConfirm => "Retire rule".to_string(),
+        InboxMsg::Cancel => "Cancel".to_string(),
         InboxMsg::Retry => "Retry".to_string(),
         InboxMsg::Dismiss => "Dismiss".to_string(),
         InboxMsg::ActionFailed { reason } => format!("Action failed: {reason}"),
@@ -299,6 +313,12 @@ pub fn inbox_id(m: &InboxMsg) -> String {
         InboxMsg::BatchAccept { n } => format!("Terima ({n})"),
         InboxMsg::BatchRetire { n } => format!("Pensiunkan ({n})"),
         InboxMsg::BatchNotUseful { n } => format!("Kurang relevan ({n})"),
+        InboxMsg::RetireSingleAsk => "Pensiunkan aturan ini? Aturan berhenti berlaku.".to_string(),
+        InboxMsg::RetireBatchAsk { n } => {
+            format!("Pensiunkan {n} aturan terpilih? Aturan berhenti berlaku.")
+        }
+        InboxMsg::RetireConfirm => "Pensiunkan aturan".to_string(),
+        InboxMsg::Cancel => "Batal".to_string(),
         InboxMsg::Retry => "Coba lagi".to_string(),
         InboxMsg::Dismiss => "Tutup".to_string(),
         InboxMsg::ActionFailed { reason } => format!("Aksi gagal: {reason}"),

@@ -57,12 +57,17 @@ pub enum DeskConfigUiAction {
     SaveByokEndpoint,
     SaveByokModel,
     SaveSecret(SecretKeySlot),
-    ClearSecret(SecretKeySlot),
+    AskClearSecret(SecretKeySlot),
+    CancelClearSecret,
+    ConfirmClearSecret(SecretKeySlot),
     SetDecisionEngine(String),
     SetJevProvider(String),
     ToggleWatchNotify,
     ToggleCheckRegistry,
     PackAct { pack_id: String, action: PackAction },
+    AskRemovePack { pack_id: String },
+    CancelRemovePack,
+    ConfirmRemovePack { pack_id: String },
     DismissError,
 }
 
@@ -78,6 +83,10 @@ pub struct DeskConfigModel {
     pending_pack_acts: BTreeMap<u64, (String, PackAction, u64)>,
     config_error: Option<String>,
     packs_error: Option<String>,
+    /// Secret slot awaiting clear confirmation, if any.
+    clear_key_ask: Option<SecretKeySlot>,
+    /// Pack id awaiting remove confirmation, if any.
+    pack_remove_ask: Option<String>,
     // Editable non-secret drafts synchronized from `PublicDeskConfig`.
     ai_model_draft: SearchInput,
     byok_endpoint_draft: SearchInput,
@@ -96,6 +105,8 @@ impl fmt::Debug for DeskConfigModel {
             .field("packs_loaded", &self.packs_loaded)
             .field("config_error", &self.config_error)
             .field("packs_error", &self.packs_error)
+            .field("clear_key_ask", &self.clear_key_ask)
+            .field("pack_remove_ask", &self.pack_remove_ask)
             .field("ai_model_draft", &self.ai_model_draft.text)
             .field("byok_endpoint_draft", &self.byok_endpoint_draft.text)
             .field("byok_model_draft", &self.byok_model_draft.text)
@@ -219,6 +230,52 @@ impl DeskConfigModel {
         self.byok_key_buf.text.clear();
         self.jev_key_buf.text.clear();
         self.openrouter_key_buf.text.clear();
+        self.clear_key_ask = None;
+        self.pack_remove_ask = None;
+    }
+
+    pub fn ask_clear_secret(&mut self, slot: SecretKeySlot) {
+        self.clear_key_ask = Some(slot);
+    }
+
+    pub fn cancel_clear_secret(&mut self) {
+        self.clear_key_ask = None;
+    }
+
+    /// The secret slot awaiting its second step, if any.
+    pub fn clear_secret_asked(&self) -> Option<SecretKeySlot> {
+        self.clear_key_ask
+    }
+
+    /// Second step. True only when `slot` was asked first.
+    pub fn confirm_clear_secret(&mut self, slot: SecretKeySlot) -> bool {
+        if self.clear_key_ask == Some(slot) {
+            self.clear_key_ask = None;
+            return true;
+        }
+        false
+    }
+
+    pub fn ask_remove_pack(&mut self, pack_id: &str) {
+        self.pack_remove_ask = Some(pack_id.to_string());
+    }
+
+    pub fn cancel_remove_pack(&mut self) {
+        self.pack_remove_ask = None;
+    }
+
+    /// The pack id awaiting its second step, if any.
+    pub fn pack_remove_asked(&self) -> Option<&str> {
+        self.pack_remove_ask.as_deref()
+    }
+
+    /// Second step. True only when `pack_id` was asked first.
+    pub fn confirm_remove_pack(&mut self, pack_id: &str) -> bool {
+        if self.pack_remove_ask.as_deref() == Some(pack_id) {
+            self.pack_remove_ask = None;
+            return true;
+        }
+        false
     }
 
     pub fn dismiss_errors(&mut self) {
@@ -282,6 +339,9 @@ impl DeskConfigModel {
 
     /// Immediately clears the secret buffer for `slot` and builds a `clear_*_key` `ConfigSet` message.
     pub fn build_clear_secret(&mut self, id: u64, slot: SecretKeySlot, now_ms: u64) -> ClientMsg {
+        if self.clear_key_ask == Some(slot) {
+            self.clear_key_ask = None;
+        }
         self.secret_buf_mut(slot).text.clear();
         let mut patch = ConfigPatch::default();
         match slot {
@@ -301,6 +361,10 @@ impl DeskConfigModel {
     ) -> Option<ClientMsg> {
         if self.is_pack_busy(&pack_id) {
             return None;
+        }
+        if matches!(action, PackAction::Remove) && self.pack_remove_ask.as_deref() == Some(&pack_id)
+        {
+            self.pack_remove_ask = None;
         }
         self.packs_error = None;
         self.pending_pack_acts
@@ -342,6 +406,13 @@ impl DeskConfigModel {
                 self.packs = packs.clone();
                 self.packs_loaded = true;
                 self.packs_error = None;
+                if self
+                    .pack_remove_ask
+                    .as_ref()
+                    .is_some_and(|id| !packs.iter().any(|p| &p.id == id && p.installed))
+                {
+                    self.pack_remove_ask = None;
+                }
                 true
             }
             ServerMsg::Ack { id, ok, error, .. } => {
@@ -603,5 +674,48 @@ mod tests {
             notes: Vec::new(),
         }));
         assert!(!model.is_pack_busy("rust-core"));
+    }
+
+    #[test]
+    fn clear_secret_needs_its_own_confirmation() {
+        let mut model = DeskConfigModel::default();
+        assert!(!model.confirm_clear_secret(SecretKeySlot::Byok));
+        model.ask_clear_secret(SecretKeySlot::Byok);
+        assert_eq!(model.clear_secret_asked(), Some(SecretKeySlot::Byok));
+        // A different slot cannot confirm another slot's ask.
+        assert!(!model.confirm_clear_secret(SecretKeySlot::Jev));
+        assert_eq!(model.clear_secret_asked(), Some(SecretKeySlot::Byok));
+        model.cancel_clear_secret();
+        assert_eq!(model.clear_secret_asked(), None);
+        assert!(!model.confirm_clear_secret(SecretKeySlot::Byok));
+        model.ask_clear_secret(SecretKeySlot::Jev);
+        assert!(model.confirm_clear_secret(SecretKeySlot::Jev));
+        assert_eq!(model.clear_secret_asked(), None);
+        // Leaving Settings drops a pending ask.
+        model.ask_clear_secret(SecretKeySlot::OpenRouter);
+        model.clear_secrets();
+        assert_eq!(model.clear_secret_asked(), None);
+    }
+
+    #[test]
+    fn remove_pack_needs_its_own_confirmation() {
+        let mut model = DeskConfigModel::default();
+        assert!(!model.confirm_remove_pack("rust-core"));
+        model.ask_remove_pack("rust-core");
+        assert_eq!(model.pack_remove_asked(), Some("rust-core"));
+        assert!(!model.confirm_remove_pack("go-core"));
+        assert_eq!(model.pack_remove_asked(), Some("rust-core"));
+        model.cancel_remove_pack();
+        assert_eq!(model.pack_remove_asked(), None);
+        // A refreshed list without the installed pack drops the ask.
+        model.ask_remove_pack("rust-core");
+        assert!(model.on_server_msg(&ServerMsg::PackList {
+            id: Some(9),
+            packs: Vec::new(),
+        }));
+        assert_eq!(model.pack_remove_asked(), None);
+        model.ask_remove_pack("rust-core");
+        assert!(model.confirm_remove_pack("rust-core"));
+        assert_eq!(model.pack_remove_asked(), None);
     }
 }

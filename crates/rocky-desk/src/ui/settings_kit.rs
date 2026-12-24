@@ -12,9 +12,6 @@ use crate::setup_settings::Tone;
 use crate::ui::theme::{HairlineExt, ThemePalette, keyboard_focus_visible};
 use crate::ui::tooltip::mono_font;
 
-/// Narrowest a row's text gets before its controls wrap below it.
-const TEXT_MIN_W: f32 = 260.0;
-
 /// A section title with an optional one-line note after it.
 pub fn section(theme: &ThemePalette, title: String, note: Option<String>) -> Div {
     let mut head = div()
@@ -79,17 +76,18 @@ pub fn row(
     note: Option<String>,
     trailing: Option<AnyElement>,
 ) -> Div {
-    // The text keeps at least TEXT_MIN_W; below that the trailing controls
-    // wrap under it instead of squeezing a path down to a few letters.
+    // Keep min_w_0 so narrow viewports (e.g. 480x420 @ 144/192 dpi) wrap text cleanly
+    // inside the card instead of overflowing past the right border.
     let mut text = div()
         .flex()
         .flex_col()
         .flex_1()
-        .min_w(px(TEXT_MIN_W))
+        .min_w_0()
         .gap(px(2.0))
         .child(
             div()
                 .w_full()
+                .min_w_0()
                 .text_size(px(13.0))
                 .text_color(rgb(theme.text_primary))
                 .child(label),
@@ -101,6 +99,8 @@ pub fn row(
         .flex()
         .flex_wrap()
         .items_center()
+        .w_full()
+        .min_w_0()
         .gap(px(12.0))
         .px(px(14.0))
         .py(px(10.0))
@@ -109,7 +109,9 @@ pub fn row(
         out = out.child(
             div()
                 .flex()
+                .flex_wrap()
                 .flex_none()
+                .max_w_full()
                 .items_center()
                 .gap(px(6.0))
                 .child(trailing),
@@ -121,6 +123,8 @@ pub fn row(
 /// Secondary text under a row label.
 pub fn note_line(theme: &ThemePalette, text: String) -> Div {
     div()
+        .w_full()
+        .min_w_0()
         .text_size(px(12.0))
         .text_color(rgb(theme.text_secondary))
         .child(text)
@@ -430,14 +434,18 @@ pub fn chip(theme: &ThemePalette, text: String, tone: Tone) -> Div {
 /// How loud a button is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Weight {
+    /// Primary brand CTA: one per context (e.g. Reconnect, Next, Allow and connect).
+    Primary,
     /// Outlined: the normal action of a row.
     Normal,
     /// Text only, for a secondary action next to a normal one.
     Quiet,
     /// Text only in red, for an action that deletes.
     QuietDanger,
-    /// Outlined in red, for Remove.
+    /// Outlined in red, for opening a destructive confirmation (e.g. Remove...).
     Danger,
+    /// Solid red confirmation button, used only after consequences & target are shown.
+    DangerConfirm,
 }
 
 pub fn button(
@@ -448,18 +456,54 @@ pub fn button(
     enabled: bool,
     handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
-    let (fg, border, hover_border) = match weight {
+    let (bg, hover_bg, active_bg, fg, border, hover_border) = match weight {
+        Weight::Primary => (
+            Some(theme.cta_bg),
+            theme.cta_bg_hover,
+            theme.cta_bg_active,
+            theme.cta_fg,
+            None,
+            None,
+        ),
         Weight::Normal => (
+            Some(theme.bg_surface),
+            theme.bg_surface_hover,
+            theme.bg_surface_active,
             theme.text_primary,
             Some(theme.border_control_rest),
             Some(theme.border_control_hover),
         ),
-        Weight::Quiet => (theme.text_secondary, None, None),
-        Weight::QuietDanger => (theme.status_failed.fg, None, None),
+        Weight::Quiet => (
+            None,
+            theme.bg_surface_hover,
+            theme.bg_surface_active,
+            theme.text_secondary,
+            None,
+            None,
+        ),
+        Weight::QuietDanger => (
+            None,
+            theme.status_failed.bg,
+            theme.bg_surface_active,
+            theme.status_failed.fg,
+            None,
+            None,
+        ),
         Weight::Danger => (
+            Some(theme.bg_surface),
+            theme.status_failed.bg,
+            theme.bg_surface_active,
             theme.status_failed.fg,
             Some(rgb(theme.border_danger)),
             Some(rgb(theme.border_danger)),
+        ),
+        Weight::DangerConfirm => (
+            Some(theme.danger_confirm_bg),
+            theme.danger_confirm_bg_hover,
+            theme.danger_confirm_bg_active,
+            theme.danger_confirm_fg,
+            None,
+            None,
         ),
     };
     let mut b = div()
@@ -468,35 +512,50 @@ pub fn button(
         .flex_none()
         .items_center()
         .justify_center()
-        .min_h(px(24.0))
-        .px(px(10.0))
-        .py(px(3.0))
+        .min_h(px(28.0))
+        .px(px(12.0))
+        .py(px(4.0))
         .rounded(px(6.0))
         .border_hairline()
         .border_color(gpui::transparent_black())
         .text_size(px(12.5))
+        .font_weight(
+            if matches!(weight, Weight::Primary | Weight::DangerConfirm) {
+                FontWeight::SEMIBOLD
+            } else {
+                FontWeight::MEDIUM
+            },
+        )
         .whitespace_nowrap()
-        .text_color(rgb(fg))
         .focus(|s| theme.focus_style(s))
         .child(label);
-    if let Some(border) = border {
-        b = b.bg(rgb(theme.bg_surface)).border_color(border);
-    }
     if enabled {
+        b = b.text_color(rgb(fg));
+        if let Some(bg_hex) = bg {
+            b = b.bg(rgb(bg_hex));
+        }
+        if let Some(border) = border {
+            b = b.border_color(border);
+        }
         b = b
             .tab_index(0)
             .cursor_pointer()
             .hover(move |s| {
-                let s = s.bg(rgb(theme.bg_surface_hover));
+                let s = s.bg(rgb(hover_bg));
                 if let Some(hb) = hover_border {
                     s.border_color(hb)
                 } else {
                     s
                 }
             })
+            .active(move |s| s.bg(rgb(active_bg)))
             .on_click(handler);
     } else {
-        b = b.opacity(0.5);
+        // Keep disabled text opaque with >= 4.5:1 contrast instead of washing out via opacity.
+        b = b
+            .bg(rgb(theme.bg_surface))
+            .border_color(theme.border_subtle)
+            .text_color(rgb(theme.text_secondary));
     }
     b
 }
@@ -516,7 +575,7 @@ pub fn segment(
         .items_center()
         .justify_center()
         .min_w(px(24.0))
-        .min_h(px(24.0))
+        .min_h(px(26.0))
         .px(px(10.0))
         .py(px(2.0))
         .rounded(px(5.0))
@@ -528,6 +587,7 @@ pub fn segment(
     s = if selected {
         s.bg(rgb(theme.bg_selected))
             .border_color(theme.border_control_rest)
+            .font_weight(FontWeight::SEMIBOLD)
             .text_color(rgb(theme.text_primary))
     } else {
         s.border_color(gpui::transparent_black())
@@ -542,10 +602,11 @@ pub fn segment(
                     s.bg(rgb(theme.bg_surface))
                         .text_color(rgb(theme.text_primary))
                 })
+                .active(|s| s.bg(rgb(theme.bg_surface_active)))
                 .on_click(handler);
         }
-    } else {
-        s = s.opacity(0.5);
+    } else if !selected {
+        s = s.text_color(rgb(theme.text_secondary));
     }
     s
 }

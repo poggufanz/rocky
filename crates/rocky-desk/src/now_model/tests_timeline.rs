@@ -44,11 +44,11 @@ fn final_review_absent_live_timeline_stays_distinct_from_empty_reply() {
         (UiLang::Id, "Memuat linimasa…", "Langkah tidak tercatat"),
     ] {
         assert_eq!(
-            live_detail(&child, None, lang, None).timeline_notice(lang),
+            live_detail(&child, None, lang, None, false, false).timeline_notice(lang),
             Some(loading)
         );
         assert_eq!(
-            live_detail(&child, Some(&[]), lang, None).timeline_notice(lang),
+            live_detail(&child, Some(&[]), lang, None, false, false).timeline_notice(lang),
             Some(empty)
         );
         let step = step_entry(
@@ -60,7 +60,7 @@ fn final_review_absent_live_timeline_stays_distinct_from_empty_reply() {
             None,
         );
         assert_eq!(
-            live_detail(&child, Some(&[step]), lang, None).timeline_notice(lang),
+            live_detail(&child, Some(&[step]), lang, None, false, false).timeline_notice(lang),
             None
         );
     }
@@ -425,12 +425,12 @@ fn workspace_review_disabling_change_cards_scrubs_a_grace_prompt() {
         !selected
             .detail(&model, UiLang::En, 2_100)
             .unwrap()
-            .prompt
+            .prompt_clean
             .contains("private live prompt")
     );
     assert!(
-        !live_detail(cached, Some(&[]), UiLang::En, Some(grace))
-            .prompt
+        !live_detail(cached, Some(&[]), UiLang::En, Some(grace), false, false)
+            .prompt_clean
             .contains("private live prompt")
     );
 }
@@ -456,7 +456,7 @@ fn workspace_review_remove_keeps_last_working_status_without_extending_its_grace
 fn workspace_review_permission_tool_is_projected_as_an_activity_note() {
     let mut waiting = agent("waiting", "", Status::NeedsYou, 1_000);
     waiting.summary = Some("Bash".into());
-    let detail = live_detail(&waiting, Some(&[]), UiLang::En, None);
+    let detail = live_detail(&waiting, Some(&[]), UiLang::En, None, false, false);
     assert_eq!(detail.status_note.as_deref(), Some("Bash"));
     assert_eq!(detail.summary.status, Status::NeedsYou);
 }

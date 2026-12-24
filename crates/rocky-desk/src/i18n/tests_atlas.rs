@@ -14,7 +14,11 @@ fn check(msg: AtlasMsg, en: &str, id: &str) {
 fn atlas_copy_renders_en_and_id() {
     check(AtlasMsg::Projects, "Projects", "Proyek");
     check(AtlasMsg::SkyChart, "Timeline", "Linimasa");
-    check(AtlasMsg::Constellation, "Turn steps", "Langkah turn");
+    check(
+        AtlasMsg::Constellation,
+        "Turn steps",
+        "Langkah dalam giliran ini",
+    );
     check(
         AtlasMsg::LayoutShortcut(AtlasLayout::Sky),
         "Timeline (1)",
@@ -23,7 +27,7 @@ fn atlas_copy_renders_en_and_id() {
     check(
         AtlasMsg::LayoutShortcut(AtlasLayout::Constellation),
         "Turn steps (2)",
-        "Langkah turn (2)",
+        "Langkah dalam giliran ini (2)",
     );
     check(
         AtlasMsg::SkySub { repo: s("rocky") },
