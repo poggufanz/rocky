@@ -193,7 +193,20 @@ jobs:
           else
             npm publish --ignore-scripts
           fi
+      - name: Generate release notes
+        id: git-cliff
+        uses: orhun/git-cliff-action@a9a95522b26fe6403f7bb24031f21fb573d0f5ff # v4.9.1
+        with:
+          config: cliff.toml
+          args: --latest --strip header
+        env:
+          OUTPUT: release-notes.md
       - name: Create GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes
+        run: |
+          if [ -s release-notes.md ] && grep -q '[^[:space:]]' release-notes.md; then
+            gh release create "$GITHUB_REF_NAME" --verify-tag --notes-file release-notes.md
+          else
+            gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes
+          fi
