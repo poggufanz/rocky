@@ -2,7 +2,27 @@
 
 Notable changes per release. Dates are the release date.
 
-## Unreleased
+## 3.0.0 — 2026-12-25
+
+### Breaking changes
+
+- Breaking: The PreToolUse hook (`rocky hook gate-event`) is now advisory-only: it emits `additionalContext` notes and never denies edits. `ROCKY_GATE_MODE`, `ROCKY_RATIONALE_GATE`, and `ROCKY_GATE_OVERRIDE` are removed.
+- Breaking: The Rocky Desk and `rockyd` pipe protocol is now version 11 (covering Knowledge Explorer, Desk config, syntax packs, two-lane Inbox attention router, quote translation, earlier attempts, and change cards). Desk and daemon binaries from different versions refuse each other, so update them together.
+- Breaking: Existing Claude Code installs must rerun `rocky setup --agent-hooks` or `rocky setup --auto` to install the `SessionStart` and `PostToolUse`/`PostToolUseFailure` tool-result hook groups (older installs report as `stale` or `absent` until updated).
+- Breaking: `rocky mcp` now serves 16 tools (14 read-only tools plus 2 write tools: `note_expectation` and `propose_rule`). Hosts that pin the MCP tool list must refresh it.
+- Breaking: `@poggufanz/rocky-cli` now carries one JavaScript runtime dependency (`jsonc-parser@3.3.1`) for comment-preserving JSONC edits.
+
+### Highlights since v2.0.0
+
+- `rocky doctor` adds a read-only local diagnostic report covering install state, hooks, daemon health, and memory coverage, with concrete remediation commands (PR #193).
+- `rocky recall` and `rocky search` add shared query filters (such as directory, time window, and origin) and `--json` output (PR #194).
+- Native Zsh shell hook support joins Bash, WSL, and PowerShell behind a shared shell adapter interface (PR #195).
+- `rocky import` adds a native JSONL import command for bringing external memory records into `ROCKY_HOME` (PR #196).
+- `<private>` exclusion tags are stripped in the shared redactor and during hook ingestion so private blocks are never recorded (PR #197).
+- Rocky Desk human-readable presentation, repository grouping, inline two-step confirmations across Settings, Connections, and Inbox, repo banner state hashing and virtualized remeasurement, and UI polish (PR #198).
+- Memory retention and retrieval follow moved files and renamed symbols in search, accept `propose_rule` batches of up to three rules with per-rule validation, hide replaced agent proposals in favor of their replacements, and list owner-written rules first in the repository overview (PR #199, PR #200, PR #201).
+
+### Detailed changes
 
 - Rocky Desk updates its shell and appearance. New Light and Dark palettes pair with an Auto theme setting that follows the OS appearance until a theme is chosen, and tooltips invert against the active palette. A top bar, far-left icon rail, and collapsible repository and agent sidebar frame the workspace (the sidebar stays hidden on Settings), with a subbar holding the scope title and page controls; on narrow windows the Activity search and filters move into the feed and the Timeline switches move above the chart. Activity groups rows into **All**, **Live**, **Failed**, and **Done** filters (keeping rows that need you first inside **Live**), adds a two-hour activity bar above the feed, and shows selected details in a floating evidence card with grouped file diff buttons, a **Recorded by Rocky** box, and a file and event count footer. The first-use consent screen uses a two-column layout pairing local setup scope with a static example preview on windows 820 px and wider, and shows the setup column alone on narrower windows. Timeline moves its session label, time-window and mode switches, and legend button into the subbar and highlights files changed by more than one agent. An animated dither backdrop sits behind the workspace and consent preview and pauses whenever the window is hidden, unfocused, or, on Windows, OS reduced motion is on.
 

@@ -4495,7 +4495,7 @@ dependencies = [
 
 [[package]]
 name = "rocky-desk"
-version = "0.1.0"
+version = "3.0.0"
 dependencies = [
  "embed-resource",
  "gpui",
@@ -4515,7 +4515,7 @@ dependencies = [
 
 [[package]]
 name = "rocky-facts"
-version = "0.1.0"
+version = "3.0.0"
 dependencies = [
  "rocky-proto",
  "serde",
@@ -4530,7 +4530,7 @@ dependencies = [
 
 [[package]]
 name = "rocky-hook"
-version = "0.1.0"
+version = "3.0.0"
 dependencies = [
  "rocky-proto",
  "serde_json",
@@ -4539,7 +4539,7 @@ dependencies = [
 
 [[package]]
 name = "rocky-proto"
-version = "0.1.0"
+version = "3.0.0"
 dependencies = [
  "libc",
  "regex-lite",
@@ -4550,7 +4550,7 @@ dependencies = [
 
 [[package]]
 name = "rockyd"
-version = "0.1.0"
+version = "3.0.0"
 dependencies = [
  "embed-resource",
  "interprocess",

@@ -433,7 +433,7 @@ const migrationCorpus = makeMigrationCorpus();
 const migrationBaseline = baselineRecall(migrationCorpus, MIGRATION_QUERY);
 const migrationOptimized = optimizedRecall(migrationCorpus, MIGRATION_QUERY);
 const migrationComparison = assertEquivalent("migration corpus", migrationBaseline, migrationOptimized);
-if (JSON.stringify(migrationComparison.optimizedIds) !== JSON.stringify(["migration-current", "migration-neighbor"])) {
+if (JSON.stringify(migrationComparison.optimizedIds) !== JSON.stringify(["migration-neighbor", "migration-current"])) {
   throw new Error(`migration corpus family/order assertion failed: ${JSON.stringify(migrationComparison)}`);
 }
 

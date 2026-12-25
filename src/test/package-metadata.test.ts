@@ -190,7 +190,7 @@ function dryRunPack(t: test.TestContext, npmCli: string): PackResult {
 }
 
 test("pack manifest entries read npm 11 arrays and npm 12 name-keyed objects", () => {
-  const entry = { name: "@poggufanz/rocky-cli", version: "2.0.0", files: [] };
+  const entry = { name: "@poggufanz/rocky-cli", version: "3.0.0", files: [] };
   assert.deepEqual(packManifestEntries([entry]), [entry]);
   assert.deepEqual(packManifestEntries({ "@poggufanz/rocky-cli": entry }), [entry]);
   for (const garbage of [null, "text", 3, true, undefined]) {
@@ -216,7 +216,7 @@ test("package launcher diagnostics survive a missing executable and undefined st
 test("public package metadata pins the scoped identity and release coordinates", () => {
   const metadata = readJson(join(packageRoot, "package.json"));
   assert.equal(metadata.name, "@poggufanz/rocky-cli");
-  assert.equal(metadata.version, "2.0.0");
+  assert.equal(metadata.version, "3.0.0");
   assert.deepEqual(metadata.bin, { rocky: "dist/index.js" });
   assert.deepEqual(metadata.engines, { node: ">=18" });
   assert.deepEqual(metadata.repository, {
@@ -257,7 +257,7 @@ test("release metadata assertion consumes valid metadata without a scope error",
   assert.doesNotThrow(() => releaseCheck.assertMetadata(state));
   assert.deepEqual(state.metadata, {
     name: "@poggufanz/rocky-cli",
-    version: "2.0.0",
+    version: "3.0.0",
     binary: "rocky",
     license: "MIT",
     author: "Muhammad Faiq",
@@ -306,12 +306,12 @@ test("package and lock pin only jsonc-parser as a runtime dependency", () => {
   assert.deepEqual(metadata.bundledDependencies ?? [], []);
   assert.deepEqual(metadata.bundleDependencies ?? [], []);
   assert.equal(lock.name, "@poggufanz/rocky-cli");
-  assert.equal(lock.version, "2.0.0");
+  assert.equal(lock.version, "3.0.0");
   assert.deepEqual(lock.dependencies ?? {}, {});
   const packages = object(lock.packages, "lock packages");
   const root = object(packages[""], "lock root");
   assert.equal(root.name, "@poggufanz/rocky-cli");
-  assert.equal(root.version, "2.0.0");
+  assert.equal(root.version, "3.0.0");
   assert.deepEqual(root.bin, { rocky: "dist/index.js" });
   assert.deepEqual(root.dependencies, runtimePin);
   assert.deepEqual(root.optionalDependencies ?? {}, {});
@@ -347,7 +347,7 @@ test("production identity constants match package metadata without duplicate lit
     });
   assert.deepEqual(occurrences, [
     { path: "src/core/package-info.ts", literal: "@poggufanz/rocky-cli" },
-    { path: "src/core/package-info.ts", literal: "2.0.0" },
+    { path: "src/core/package-info.ts", literal: "3.0.0" },
   ]);
 });
 
@@ -360,7 +360,7 @@ test("npm pack dry-run exposes only the bounded production payload", async (t) =
   }
   const packed = dryRunPack(t, npmCli);
   assert.equal(packed.name, "@poggufanz/rocky-cli");
-  assert.equal(packed.version, "2.0.0");
+  assert.equal(packed.version, "3.0.0");
   assert.ok(packed.size < 1_000_000, `tarball is ${packed.size} bytes`);
   assert.ok(Number.isFinite(packed.unpackedSize) && packed.unpackedSize > 0);
   const paths = packed.files.map(({ path }) => path).sort();
