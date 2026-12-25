@@ -52,7 +52,7 @@ That companion line is an original Rocky project tagline, not a quotation from a
 npm install -g @poggufanz/rocky-cli
 ```
 
-Current release: `@poggufanz/rocky-cli@0.7.6`. One install includes the `rocky` CLI and its MCP server. The development tool catalog includes the `note_expectation` write tool. The unrelated unscoped `rocky-cli` package is not this project and Rocky never installs, upgrades, or removes it. The binary name remains `rocky`, so npm reports any local binary-name conflict through its normal install behavior.
+Current release: `@poggufanz/rocky-cli@3.0.0`. One install includes the `rocky` CLI and its MCP server. The tool catalog includes the `note_expectation` and `propose_rule` write tools. The unrelated unscoped `rocky-cli` package is not this project and Rocky never installs, upgrades, or removes it. The binary name remains `rocky`, so npm reports any local binary-name conflict through its normal install behavior.
 
 Repository layout: a fresh clone of the canonical upstream repository (`https://github.com/poggufanz/rocky.git`) is the package root; run `npm install`, `npm test`, and `npm pack` there. In this outer workspace, that same package root is the `rocky/` directory. Canonical developer branch is `main`; `iq` is a remediation branch, not a second release line.
 
@@ -657,7 +657,7 @@ External network requests are documented by feature: `rocky check`'s consent-gat
 
 `rocky brief` shipped in v0.6 and is no longer deferred. BYOK annotation and `attest` remain deferred. The memory circuit breaker ships as an advisory, not an enforcer: a failure-cycle gate note plus `rocky stats --cycles`, fail-open, never blocking. Codex and Gemini agent-log adapters are deferred too — Codex's local session format drifted to a SQLite hybrid, and Gemini persists no thoughts to read. The earlier `rocky explain` idea is superseded; teach mode uses `rocky teach` and `explain` records.
 
-The published package version is v2.0.0. The changelog's Unreleased section tracks additions in the development checkout.
+The published package version is v3.0.0. The changelog tracks additions per release.
 
 ## Contributing
 

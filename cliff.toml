@@ -1,0 +1,47 @@
+# git-cliff configuration for Rocky
+# Release headings use `## X.Y.Z — YYYY-MM-DD` (no brackets, ISO date) to satisfy
+# scripts/release-check.mjs and crates/rocky-desk/src/whats_new.rs.
+
+[changelog]
+header = """
+# Changelog
+
+Notable changes per release. Dates are the release date.
+
+"""
+body = """
+{% if version %}\
+## {{ version | trim_start_matches(pat="v") }} — {{ timestamp | date(format="%Y-%m-%d") }}
+{% else %}\
+## Unreleased
+{% endif %}\
+{% for group, commits in commits | group_by(attribute="group") %}
+
+### {{ group | striptags | trim }}
+{% for commit in commits %}
+- {% if commit.breaking %}Breaking: {% endif %}{% if commit.scope %}**{{ commit.scope }}**: {% endif %}{{ commit.message | upper_first }}\
+{% endfor %}
+{% endfor %}
+"""
+trim = true
+
+[git]
+conventional_commits = true
+filter_unconventional = true
+split_commits = false
+commit_parsers = [
+  { message = "^feat", group = "Features" },
+  { message = "^fix", group = "Fixes" },
+  { message = "^perf", group = "Performance" },
+  { message = "^refactor", group = "Other changes" },
+  { message = "^docs", group = "Other changes" },
+  { message = "^ci", group = "Other changes" },
+  { message = "^build", group = "Other changes" },
+  { message = "^test", group = "Other changes" },
+  { message = "^chore\\(release\\)", skip = true },
+  { message = "^chore\\(deps\\)", skip = true },
+  { message = "^chore", group = "Other changes" },
+]
+filter_commits = true
+tag_pattern = "v[0-9].*"
+sort_commits = "newest"

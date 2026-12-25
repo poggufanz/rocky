@@ -6,7 +6,7 @@
 [![npm](https://img.shields.io/npm/v/@poggufanz/rocky-cli?style=flat-square)](https://www.npmjs.com/package/@poggufanz/rocky-cli)
 [![MIT license](https://img.shields.io/badge/license-MIT-blue.svg?style=flat-square)](LICENSE)
 
-[Release v2.0.0](https://github.com/poggufanz/rocky/releases/tag/v2.0.0) | [Changelog](CHANGELOG.md) | [License](LICENSE) | [Security](https://github.com/poggufanz/rocky/blob/main/SECURITY.md) | [Contributing](https://github.com/poggufanz/rocky/blob/main/CONTRIBUTING.md)
+[Release v3.0.0](https://github.com/poggufanz/rocky/releases/tag/v3.0.0) | [Changelog](CHANGELOG.md) | [License](LICENSE) | [Security](https://github.com/poggufanz/rocky/blob/main/SECURITY.md) | [Contributing](https://github.com/poggufanz/rocky/blob/main/CONTRIBUTING.md)
 
 Your AI writes code. Rocky helps you understand what you own. It remembers failed commands and later fixes, then brings that history back through the CLI, desktop app, and MCP. Supported agent hooks also keep a bounded record of what you asked for, which files changed, and why the agent said it changed them.
 
@@ -32,7 +32,7 @@ Rocky Desk captures live activity and builds change cards from Claude Code and C
 
 Requires Node.js 18 or newer. The package name is `@poggufanz/rocky-cli`; the unrelated unscoped `rocky-cli` package is not this project.
 
-Current release: `@poggufanz/rocky-cli@2.0.0`. See the [release notes](https://github.com/poggufanz/rocky/releases/tag/v2.0.0) or the full [changelog](CHANGELOG.md).
+Current release: `@poggufanz/rocky-cli@3.0.0`. See the [release notes](https://github.com/poggufanz/rocky/releases/tag/v3.0.0) or the full [changelog](CHANGELOG.md).
 
 **Agent self-setup (any harness).** Working with an agent outside Claude Code or Codex (OpenCode, Gemini CLI, anything else)? [docs/agents/INSTALL.md](docs/agents/INSTALL.md) covers the shell hook, the notify rationale lane, and optional MCP registration, and every step that edits your files asks for approval first. On Claude Code and Codex, `rocky setup --agent-hooks` and `rocky setup` capture more, automatically. To hand it to the agent:
 
@@ -54,7 +54,7 @@ When it fails, Rocky fingerprints the useful stderr lines and writes a local rec
 rocky recall "build failure"
 ```
 
-On Bash, WSL, or PowerShell, install the shell hook if you want passive command memory:
+On Bash, Zsh, WSL, or PowerShell, install the shell hook if you want passive command memory:
 
 ```bash
 rocky hook install
@@ -93,10 +93,14 @@ The first run fails and Rocky remembers it; the second run works, and Rocky know
 | `rocky check` | Scans a pending push for secrets, checks new npm package names after consent, and asks one comprehension question. |
 | Nervous System | Supported Claude Code and Codex hooks record bounded intent, path, excerpt, and stated-rationale evidence. |
 | Dictionary | `rocky what`, `rocky how`, `rocky why`, `rocky digest`, `rocky quiz`, and `rocky export` turn remembered changes back into plain explanations. |
-| `rocky mcp` | Serves 14 read-only tools and one write tool (`note_expectation`, for agent testimony) over local stdio. Sanitized output is the default. |
+| `rocky mcp` | Serves 14 read-only tools and 2 write tools (`note_expectation` for agent testimony, `propose_rule` for agent rule proposals) over local stdio. Sanitized output is the default. |
+| `rocky doctor` | Prints a read-only local diagnostic report for installs, hooks, daemon health, and memory with remediation commands. |
+| `rocky import` | Imports external JSONL memory records into local `ROCKY_HOME` storage. |
+| `rocky wrap` | Launches any CLI agent with a Rocky session ID and best-effort session start/stop attribution. |
+| `rocky attempts` | Lists chronological attempts, later outcomes, and observed/testified edits for recurring errors. |
 | Concepts & advisory gate | A concept lexicon (`rocky concepts`) plus an advisory PreToolUse hook (`rocky hook gate-event`) that prints `{}` or an `additionalContext` note and never denies. |
 | Host setup | `rocky setup` registers supported hosts after consent; `rocky setup --remove` also removes a voice skill left by an older release (refuses while desk consent is approved). |
-| `rocky hook` | Manage the optional Bash, WSL, and PowerShell shell hooks. |
+| `rocky hook` | Manage the optional Bash, Zsh, WSL, and PowerShell shell hooks. |
 | `rocky model` | Configure optional loopback Ollama (`status\|use\|off`). |
 | `rocky pack` | Install the bundled Rust or TypeScript syntax dictionary (`add\|list\|remove`); pinned files are verified before an installed pack changes. |
 | `rocky hook gate-event`, `rocky hook agent-event generic` | Advisory PreToolUse hook endpoint and the universal agent notify endpoint. |

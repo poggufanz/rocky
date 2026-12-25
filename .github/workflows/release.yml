@@ -31,6 +31,11 @@ jobs:
               exit 1
             fi
           done
+          cargo_version="$(node -e "const fs=require('fs'); const text=fs.readFileSync('Cargo.toml','utf8'); const sec=text.match(/\\[workspace\\.package\\]([\\s\\S]*?)(?:\\n\\[|$)/); const m=sec && sec[1].match(/^\\s*version\\s*=\\s*\"([^\"]+)\"/m); if (!m) { console.error('Cargo.toml [workspace.package] version not found'); process.exit(1); } console.log(m[1]);")"
+          if [ "$cargo_version" != "$VERSION" ]; then
+            echo "Cargo.toml [workspace.package] version is $cargo_version, expected $VERSION" >&2
+            exit 1
+          fi
       - name: Require a successful CI run for this commit
         env:
           GH_TOKEN: ${{ github.token }}
