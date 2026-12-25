@@ -22,11 +22,11 @@ const packageMetadata = JSON.parse(readFileSync(join(packageRoot, "package.json"
 const PACKAGE_NAME = "@poggufanz/rocky-cli";
 const PACKAGE_VERSION = packageMetadata.version;
 const PACKAGE_BINARY = "rocky";
-// Re-pinned once the v2.0.0 tag existed, in a commit of its own — the same order v0.5.1 and
-// v1.0.0 used (release commit, then tag, then baseline pin). Pinning before the tag is cut
-// fails validateGitReleaseState, because refs/tags/<RELEASE_TAG> cannot resolve yet.
-const RELEASE_TAG = "v2.0.0";
-const RELEASE_COMMIT = "7567b7b57961fabaecf2fb249a38940b789e1b37";
+// Re-pinned once the v3.0.0 tag existed, in a commit of its own — the same order v0.5.1,
+// v1.0.0, and v2.0.0 used (release commit, then tag, then baseline pin). Pinning before the
+// tag is cut fails validateGitReleaseState, because refs/tags/<RELEASE_TAG> cannot resolve yet.
+const RELEASE_TAG = "v3.0.0";
+const RELEASE_COMMIT = "61e856ac6da6d3d026e58d1d94fd106879ad73bd";
 const CANONICAL_BRANCH = "main";
 const CANONICAL_REPOSITORY_URL = "https://github.com/poggufanz/rocky.git";
 const CANONICAL_PACKAGE_ROOT = "rocky/";
