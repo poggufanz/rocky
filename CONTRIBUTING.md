@@ -65,7 +65,9 @@ Don't weaken an existing assertion to make room for a change. If an assertion is
 
 ## Platform notes
 
-CI runs Ubuntu current, Ubuntu Node 18, macOS, and Windows. Two traps have already cost real debugging time.
+CI runs Ubuntu current, Ubuntu Node 18, macOS, and Windows. Opening or updating a pull request runs the matrix against the proposed merge. A newer revision cancels unfinished CI for that PR. Pushes to `main` and tags run independently. To check a branch before opening a PR, use **Actions → CI → Run workflow** and select the branch.
+
+Two traps have already cost real debugging time.
 
 On macOS, `os.tmpdir()` sits under a symlink, because `/var` links to `/private/var`. Rocky's topology guard correctly refuses a config path with a symlinked ancestor, so test fixtures need to resolve the real path or the adapter will refuse and the failure will look like a product bug.
 
