@@ -1416,12 +1416,8 @@ interface MemoryCacheEntry {
   coverage: MemoryCoverage;
   /** Raw fingerprint -> record indices, built in the same consumeBytes pass. */
   fpByRaw: Map<string, number[]>;
-  /** File byte offset per record index; -1 for non-failure rows. */
-  fpOffsets: number[];
-  /** Raw fingerprint -> file byte offsets, built in the same pass (sidecar source). */
-  fpOffsetsByRaw: Map<string, number[]>;
-  /** Newest record index per raw fingerprint (representative for dedup). */
-  fpRepresentative: Map<string, number>;
+  /** File byte offset per accepted record, shared by every view of this snapshot. */
+  recordOffsets: readonly number[];
   /** True when any failure needs legacy/migration proof (exact fast path falls back for single-hex queries). */
   fpHasLegacy: boolean;
   /** Precomputed flag: true when any record is a fix requiring resolution. */
@@ -1604,7 +1600,9 @@ function memoryContentWitness(path: string, expected: BigIntStats): string | und
 
 function freezeMemoryRecord(record: MemoryRecord): MemoryRecord {
   if (record.kind === "failure") {
-    return Object.freeze({ ...record, signature: Object.freeze([...record.signature]) }) as unknown as MemoryRecord;
+    // Both the record and strings()'s signature are fresh parser-owned values.
+    Object.freeze(record.signature);
+    return Object.freeze(record);
   }
   if (record.kind === "fix") {
     return Object.freeze({
@@ -1657,25 +1655,28 @@ function freezeMemoryRecord(record: MemoryRecord): MemoryRecord {
   return Object.freeze({ ...record });
 }
 
-function materializeMemoryRecords(records: readonly MemoryRecord[]): MemoryRecord[] {
-  return records.map((record) => {
-    if (record.kind !== "failure") return record;
-    const { resolvedBy: _resolvedBy, ...withoutResolution } = record;
-    return { ...withoutResolution };
-  });
-}
-
-function freezeMaterializedRecords(records: MemoryRecord[]): MemoryRecord[] {
-  return Object.freeze(records.map(freezeMemoryRecord)) as unknown as MemoryRecord[];
+/** The parser never trusts a stored resolvedBy. Start from the unresolved,
+ * frozen snapshot on every clock change and copy only rows we resolve. */
+function resolvedSnapshot(records: readonly MemoryRecord[], now: number): MemoryRecord[] {
+  const view = records.slice();
+  applyResolutions(view, now, "snapshot");
+  return Object.freeze(view) as MemoryRecord[];
 }
 
 export function resolveMemoryRecords(records: MemoryRecord[], now: number): void {
-  const byId = new Map(records.map((record) => [record.id, record]));
+  applyResolutions(records, now, "in-place");
+}
+
+function applyResolutions(records: MemoryRecord[], now: number, mode: "snapshot" | "in-place"): void {
+  const byId = new Map<string, number>();
+  for (let i = 0; i < records.length; i += 1) byId.set(records[i]!.id, i);
   for (const record of records) {
     if (record.kind !== "fix") continue;
     if (record.ts > now) continue;
     for (const failureId of record.failureIds) {
-      const failure = byId.get(failureId);
+      const position = byId.get(failureId);
+      if (position === undefined) continue;
+      const failure = records[position];
       // Resolution is a one-way transition. Legacy duplicate fix lines stay
       // readable, but a later duplicate must not rewrite provenance or make
       // resolvedBy depend on append order beyond the first confirmed event.
@@ -1695,7 +1696,8 @@ export function resolveMemoryRecords(records: MemoryRecord[], now: number): void
       // Old records remain readable, but legacy signature/program grades are
       // re-proved with v1 identity before they can count as resolved.
       if (failureIdentity.reliable && fixIdentity.reliable && failureIdentity.value === fixIdentity.value) {
-        failure.resolvedBy = record.id;
+        if (mode === "snapshot") records[position] = Object.freeze({ ...failure, resolvedBy: record.id });
+        else failure.resolvedBy = record.id;
       }
     }
   }
@@ -1708,8 +1710,6 @@ interface ParsedMemoryRange {
   bytesScanned: number;
   stoppedAtRecordCap: boolean;
   fpByRaw: Map<string, number[]>;
-  fpOffsetsByRaw: Map<string, number[]>;
-  fpRepresentative: Map<string, number>;
   recordOffsets: number[];
   fpHasLegacy: boolean;
   needsRes: boolean;
@@ -1736,14 +1736,9 @@ function parseMemoryRange(
   let offset = startOffset;
   const records: MemoryRecord[] = [];
   const seenIds = new Set<string>();
-  // Lazy exact index, built in this same byte pass (never a second scan):
-  // raw fingerprint -> record indices + file offsets, plus the newest
-  // record index per fingerprint as the dedup representative. For modern
-  // v2-only files raw == canonical, so the representative is exact; legacy
-  // families are resolved later via the migration index in the query layer.
+  // Exact lookups need the positions of matching failures. The sidecar
+  // writer reads byte offsets by record position, including non-failures.
   const fpByRaw = new Map<string, number[]>();
-  const fpOffsetsByRaw = new Map<string, number[]>();
-  const fpRepresentative = new Map<string, number>();
   const recordOffsets: number[] = [];
   let fpHasLegacy = false;
   let needsRes = false;
@@ -1764,10 +1759,6 @@ function parseMemoryRange(
     const bucket = fpByRaw.get(fp);
     if (bucket === undefined) fpByRaw.set(fp, [index]);
     else bucket.push(index);
-    const offsets = fpOffsetsByRaw.get(fp);
-    if (offsets === undefined) fpOffsetsByRaw.set(fp, [fileOffset]);
-    else offsets.push(fileOffset);
-    fpRepresentative.set(fp, index);
     if (record.fingerprintV !== 2 || !/^[0-9a-f]{16}$/u.test(fp)) fpHasLegacy = true;
   };
   const consumeDecodedLine = (rawLine: string, nextStart: number): void => {
@@ -1886,8 +1877,6 @@ function parseMemoryRange(
     bytesScanned: offset - startOffset,
     stoppedAtRecordCap,
     fpByRaw,
-    fpOffsetsByRaw,
-    fpRepresentative,
     recordOffsets,
     fpHasLegacy,
     needsRes,
@@ -1985,25 +1974,21 @@ export function loadMemoryChecked(path = resolveRockyPaths().memory, now = Date.
         if (!cachedEntry.needsRes) {
           const cached = cachedEntry.records as MemoryRecord[];
           publishFingerprintIndex(cached, cachedEntry.fpByRaw, cachedEntry.fpHasLegacy);
-          publishRecordOffsets(cached, cachedEntry.fpOffsets);
+          publishRecordOffsets(cached, cachedEntry.recordOffsets);
           return { records: cached, complete: cachedEntry.complete, coverage: cachedEntry.coverage };
         }
         if (now >= cachedEntry.maxResTs) {
           if (cachedEntry.resolvedRecords === undefined) {
-            const records = materializeMemoryRecords(cachedEntry.records);
-            resolveMemoryRecords(records, now);
-            const frozen = freezeMaterializedRecords(records);
+            const frozen = resolvedSnapshot(cachedEntry.records, now);
             publishFingerprintIndex(frozen, cachedEntry.fpByRaw, cachedEntry.fpHasLegacy);
-            publishRecordOffsets(frozen, cachedEntry.fpOffsets);
+            publishRecordOffsets(frozen, cachedEntry.recordOffsets);
             cachedEntry.resolvedRecords = frozen;
           }
           return { records: cachedEntry.resolvedRecords, complete: cachedEntry.complete, coverage: cachedEntry.coverage };
         }
-        const records = materializeMemoryRecords(cachedEntry.records);
-        resolveMemoryRecords(records, now);
-        const frozen = freezeMaterializedRecords(records);
+        const frozen = resolvedSnapshot(cachedEntry.records, now);
         publishFingerprintIndex(frozen, cachedEntry.fpByRaw, cachedEntry.fpHasLegacy);
-        publishRecordOffsets(frozen, cachedEntry.fpOffsets);
+        publishRecordOffsets(frozen, cachedEntry.recordOffsets);
         return { records: frozen, complete: cachedEntry.complete, coverage: cachedEntry.coverage };
       }
     }
@@ -2111,29 +2096,25 @@ export function loadMemoryChecked(path = resolveRockyPaths().memory, now = Date.
         complete,
         coverage,
         fpByRaw: parsed!.fpByRaw,
-        fpOffsets: [...parsed!.recordOffsets],
-        fpOffsetsByRaw: parsed!.fpOffsetsByRaw,
-        fpRepresentative: parsed!.fpRepresentative,
+        recordOffsets: Object.freeze(parsed!.recordOffsets),
         fpHasLegacy: parsed!.fpHasLegacy,
         needsRes: parsed!.needsRes,
         maxResTs: parsed!.maxResTs,
       };
       setMemoryCacheEntry(path, newEntry);
       publishFingerprintIndex(frozenRecords as MemoryRecord[], parsed!.fpByRaw, parsed!.fpHasLegacy);
-      publishRecordOffsets(frozenRecords as MemoryRecord[], [...parsed!.recordOffsets]);
+      publishRecordOffsets(frozenRecords, newEntry.recordOffsets);
     } else {
       clearMemoryCacheEntry(path);
     }
     if (!parsed!.needsRes) {
       return { records: frozenRecords as MemoryRecord[], complete, coverage };
     }
-    const materialized = materializeMemoryRecords(frozenRecords);
-    resolveMemoryRecords(materialized, now);
-    const frozenMaterialized = freezeMaterializedRecords(materialized);
-    if (witness !== undefined) {
-      publishFingerprintIndex(frozenMaterialized, parsed!.fpByRaw, parsed!.fpHasLegacy);
-      publishRecordOffsets(frozenMaterialized, [...parsed!.recordOffsets]);
-      if (newEntry !== undefined && now >= newEntry.maxResTs) {
+    const frozenMaterialized = resolvedSnapshot(frozenRecords, now);
+    if (newEntry !== undefined) {
+      publishFingerprintIndex(frozenMaterialized, newEntry.fpByRaw, newEntry.fpHasLegacy);
+      publishRecordOffsets(frozenMaterialized, newEntry.recordOffsets);
+      if (now >= newEntry.maxResTs) {
         newEntry.resolvedRecords = frozenMaterialized;
       }
     }
