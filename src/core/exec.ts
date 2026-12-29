@@ -12,6 +12,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { existsSync, statSync } from "node:fs";
 import { constants } from "node:os";
 import { isAbsolute } from "node:path";
+import type { Readable, Writable } from "node:stream";
 import { StringDecoder } from "node:string_decoder";
 import { commandIdentity, firstSignalLine } from "./fingerprint.js";
 import { trackChildStderr } from "../ui/rocky.js";
@@ -389,6 +390,25 @@ export function defaultRunShell(platform: NodeJS.Platform = process.platform): b
   return existsSync("/bin/bash") ? "/bin/bash" : true;
 }
 
+/** Pause only the stream that filled its destination. A downstream reader
+ * can disappear instead of draining (e.g. head); keep consuming the child's
+ * diagnostics in that case and never end the parent's own streams. */
+function forwardChunk(source: Readable, destination: Writable, chunk: Buffer): void {
+  if (destination.destroyed || destination.writableEnded || destination.write(chunk)) return;
+  source.pause();
+  const resume = (): void => {
+    destination.off("drain", resume);
+    destination.off("close", resume);
+    destination.off("finish", resume);
+    source.off("close", resume);
+    if (!source.destroyed) source.resume();
+  };
+  destination.once("drain", resume);
+  destination.once("close", resume);
+  destination.once("finish", resume);
+  source.once("close", resume);
+}
+
 export function runProcess(cmd: string, options: ExecOptions = {}): Promise<ExecResult> {
   const start = Date.now();
   const buffer = createTailBuffer(options.tailLines, options.maxLineBytes);
@@ -438,18 +458,20 @@ export function runProcess(cmd: string, options: ExecOptions = {}): Promise<Exec
       idleTimer.unref();
     }
 
-    child.stdout?.on("data", (chunk: Buffer) => {
+    const stdout = child.stdout;
+    stdout?.on("data", (chunk: Buffer) => {
       if (stdoutBuffer && stdoutDecoder) {
         stdoutBuffer.push(stdoutDecoder.write(chunk));
       }
-      process.stdout.write(chunk); // stream through untouched, unbounded, unmodified
+      forwardChunk(stdout, process.stdout, chunk);
     });
 
-    child.stderr?.on("data", (chunk: Buffer) => {
+    const stderr = child.stderr;
+    stderr?.on("data", (chunk: Buffer) => {
       lastActivity = Date.now();
       buffer.push(decoder.write(chunk));
       trackChildStderr(chunk);
-      process.stderr.write(chunk); // stream through untouched, unbounded, unmodified
+      forwardChunk(stderr, process.stderr, chunk);
     });
 
     child.on("close", (code, signal) => {
