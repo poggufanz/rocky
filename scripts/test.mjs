@@ -1,12 +1,13 @@
-import { existsSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
 import { copyShellAssets } from "./copy-assets.mjs";
+import { findTests, focusedTests } from "./test-files.mjs";
 
 const packageRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
 const testDist = join(packageRoot, ".test-dist");
-const filters = process.argv.slice(2).map((filter) => filter.replaceAll("\\", "/"));
+const filters = process.argv.slice(2);
 
 class CommandFailed extends Error {
   constructor(status) {
@@ -39,20 +40,19 @@ function run(file, args) {
   if (result.status !== 0) throw new CommandFailed(result.status ?? 1);
 }
 
-function findTests(directory) {
-  return readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
-    const path = join(directory, entry.name);
-    if (entry.isDirectory()) return findTests(path);
-    return entry.isFile() && entry.name.endsWith(".test.js") ? [path] : [];
-  });
-}
-
 try {
+  const focus = filters.length > 0 ? focusedTests(packageRoot, filters) : undefined;
   run(process.execPath, [join(packageRoot, "scripts", "build.mjs")]);
   rmSync(testDist, { recursive: true, force: true });
+  let project = join(packageRoot, "tsconfig.test.json");
+  if (focus) {
+    mkdirSync(testDist);
+    project = join(testDist, "focused.json");
+    writeFileSync(project, JSON.stringify(focus.config));
+  }
   run(process.execPath, [
     join(packageRoot, "node_modules", "typescript", "bin", "tsc"),
-    "-p", join(packageRoot, "tsconfig.test.json"),
+    "-p", project,
   ]);
   // Stage shell assets into .test-dist/shell/ exactly once, in this single
   // parent process, before any test file (each running in its own concurrent
@@ -60,13 +60,7 @@ try {
   // path itself. See src/test/shell-assets-fixture.ts for the read-only
   // verification every consumer does instead of writing.
   copyShellAssets(join(packageRoot, "src", "shell"), join(testDist, "shell"));
-  const allTests = findTests(join(testDist, "test")).sort();
-  const selected = filters.length === 0
-    ? allTests
-    : allTests.filter((file) => {
-      const path = file.replaceAll("\\", "/");
-      return filters.some((filter) => path.includes(filter));
-    });
+  const selected = focus?.selected ?? findTests(join(testDist, "test"), ".test.js").sort();
   if (selected.length === 0) throw new Error(`no tests match: ${filters.join(", ")}`);
   run(process.execPath, ["--test", ...selected]);
 

@@ -8,6 +8,40 @@ import { spawnSync } from "node:child_process";
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 
+test("focused compilation keeps production and helpers and matches emitted paths", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "rocky focused "));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const { focusedTests } = await import(new URL("../../scripts/test-files.mjs", import.meta.url).href) as {
+    focusedTests(root: string, filters: string[]): { config: object; selected: string[] };
+  };
+  for (const path of ["main.ts", "test/helper.ts", "test/alpha.test.ts", "test/nested/beta.test.ts", "test/other.test.ts"]) {
+    const file = join(root, "src", path);
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, "export {};\n");
+  }
+  const output = join(root, ".test-dist");
+  const { config, selected } = focusedTests(root, ["nested\\beta.test.js", "test/alpha", "test/alpha.test.js"]);
+  assert.deepEqual(selected, [join(output, "test", "alpha.test.js"), join(output, "test", "nested", "beta.test.js")]);
+  assert.throws(() => focusedTests(root, ["other.test.ts"]), /no tests match: other\.test\.ts/);
+
+  // Ask the compiler to resolve the actual extends/include/exclude rules without emitting.
+  for (const name of ["tsconfig.json", "tsconfig.test.json"]) {
+    writeFileSync(join(root, name), readFileSync(join(repoRoot, name)));
+  }
+  mkdirSync(output);
+  const project = join(output, "focused.json");
+  writeFileSync(project, JSON.stringify(config));
+  const result = spawnSync(process.execPath, [
+    join(repoRoot, "node_modules", "typescript", "bin", "tsc"), "-p", project, "--showConfig",
+  ], { cwd: root, encoding: "utf8" });
+  assert.equal(result.status, 0, result.stderr || result.stdout);
+  const parsed = JSON.parse(result.stdout) as { compilerOptions: { strict: boolean }; files: string[] };
+  assert.equal(parsed.compilerOptions.strict, true);
+  assert.deepEqual(parsed.files.map((path) => path.replaceAll("\\", "/")).sort(), [
+    "../src/main.ts", "../src/test/alpha.test.ts", "../src/test/helper.ts", "../src/test/nested/beta.test.ts",
+  ]);
+});
+
 test("CI invokes the shared release-truth gate without a version literal", () => {
   const workflow = readFileSync(join(repoRoot, ".github", "workflows", "ci.yml"), "utf8");
   assert.match(workflow, /fetch-depth:\s*0/);
