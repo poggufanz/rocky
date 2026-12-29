@@ -1600,7 +1600,9 @@ function memoryContentWitness(path: string, expected: BigIntStats): string | und
 
 function freezeMemoryRecord(record: MemoryRecord): MemoryRecord {
   if (record.kind === "failure") {
-    return Object.freeze({ ...record, signature: Object.freeze([...record.signature]) }) as unknown as MemoryRecord;
+    // Both the record and strings()'s signature are fresh parser-owned values.
+    Object.freeze(record.signature);
+    return Object.freeze(record);
   }
   if (record.kind === "fix") {
     return Object.freeze({
@@ -1653,25 +1655,28 @@ function freezeMemoryRecord(record: MemoryRecord): MemoryRecord {
   return Object.freeze({ ...record });
 }
 
-function materializeMemoryRecords(records: readonly MemoryRecord[]): MemoryRecord[] {
-  return records.map((record) => {
-    if (record.kind !== "failure") return record;
-    const { resolvedBy: _resolvedBy, ...withoutResolution } = record;
-    return { ...withoutResolution };
-  });
-}
-
-function freezeMaterializedRecords(records: MemoryRecord[]): MemoryRecord[] {
-  return Object.freeze(records.map(freezeMemoryRecord)) as unknown as MemoryRecord[];
+/** The parser never trusts a stored resolvedBy. Start from the unresolved,
+ * frozen snapshot on every clock change and copy only rows we resolve. */
+function resolvedSnapshot(records: readonly MemoryRecord[], now: number): MemoryRecord[] {
+  const view = records.slice();
+  applyResolutions(view, now, "snapshot");
+  return Object.freeze(view) as MemoryRecord[];
 }
 
 export function resolveMemoryRecords(records: MemoryRecord[], now: number): void {
-  const byId = new Map(records.map((record) => [record.id, record]));
+  applyResolutions(records, now, "in-place");
+}
+
+function applyResolutions(records: MemoryRecord[], now: number, mode: "snapshot" | "in-place"): void {
+  const byId = new Map<string, number>();
+  for (let i = 0; i < records.length; i += 1) byId.set(records[i]!.id, i);
   for (const record of records) {
     if (record.kind !== "fix") continue;
     if (record.ts > now) continue;
     for (const failureId of record.failureIds) {
-      const failure = byId.get(failureId);
+      const position = byId.get(failureId);
+      if (position === undefined) continue;
+      const failure = records[position];
       // Resolution is a one-way transition. Legacy duplicate fix lines stay
       // readable, but a later duplicate must not rewrite provenance or make
       // resolvedBy depend on append order beyond the first confirmed event.
@@ -1691,7 +1696,8 @@ export function resolveMemoryRecords(records: MemoryRecord[], now: number): void
       // Old records remain readable, but legacy signature/program grades are
       // re-proved with v1 identity before they can count as resolved.
       if (failureIdentity.reliable && fixIdentity.reliable && failureIdentity.value === fixIdentity.value) {
-        failure.resolvedBy = record.id;
+        if (mode === "snapshot") records[position] = Object.freeze({ ...failure, resolvedBy: record.id });
+        else failure.resolvedBy = record.id;
       }
     }
   }
@@ -1973,18 +1979,14 @@ export function loadMemoryChecked(path = resolveRockyPaths().memory, now = Date.
         }
         if (now >= cachedEntry.maxResTs) {
           if (cachedEntry.resolvedRecords === undefined) {
-            const records = materializeMemoryRecords(cachedEntry.records);
-            resolveMemoryRecords(records, now);
-            const frozen = freezeMaterializedRecords(records);
+            const frozen = resolvedSnapshot(cachedEntry.records, now);
             publishFingerprintIndex(frozen, cachedEntry.fpByRaw, cachedEntry.fpHasLegacy);
             publishRecordOffsets(frozen, cachedEntry.recordOffsets);
             cachedEntry.resolvedRecords = frozen;
           }
           return { records: cachedEntry.resolvedRecords, complete: cachedEntry.complete, coverage: cachedEntry.coverage };
         }
-        const records = materializeMemoryRecords(cachedEntry.records);
-        resolveMemoryRecords(records, now);
-        const frozen = freezeMaterializedRecords(records);
+        const frozen = resolvedSnapshot(cachedEntry.records, now);
         publishFingerprintIndex(frozen, cachedEntry.fpByRaw, cachedEntry.fpHasLegacy);
         publishRecordOffsets(frozen, cachedEntry.recordOffsets);
         return { records: frozen, complete: cachedEntry.complete, coverage: cachedEntry.coverage };
@@ -2108,9 +2110,7 @@ export function loadMemoryChecked(path = resolveRockyPaths().memory, now = Date.
     if (!parsed!.needsRes) {
       return { records: frozenRecords as MemoryRecord[], complete, coverage };
     }
-    const materialized = materializeMemoryRecords(frozenRecords);
-    resolveMemoryRecords(materialized, now);
-    const frozenMaterialized = freezeMaterializedRecords(materialized);
+    const frozenMaterialized = resolvedSnapshot(frozenRecords, now);
     if (newEntry !== undefined) {
       publishFingerprintIndex(frozenMaterialized, newEntry.fpByRaw, newEntry.fpHasLegacy);
       publishRecordOffsets(frozenMaterialized, newEntry.recordOffsets);

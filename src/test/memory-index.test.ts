@@ -124,6 +124,28 @@ test("time-specific fix views share immutable byte offsets and preserve the writ
   assert.deepEqual(findByFingerprintOnDisk(other.fingerprint, path).hits.map((hit) => hit.id), ["other"]);
 });
 
+test("fix resolution copies only changed failures and isolates earlier views", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "rocky-resolved-snapshot-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const path = join(root, "memory.jsonl");
+  const failed = failure("failed", "npm test", ["missing"], "missing", 100, { resolvedBy: "untrusted" });
+  const other = failure("other", "npm test", ["missing"], "missing", 120);
+  const fix = { kind: "fix" as const, id: "first", ts: 200, cwd: failed.cwd, cmd: failed.cmd, failureIds: [failed.id] };
+  writeLines(path, [failed, other, fix, { ...fix, id: "second", ts: 250 }]);
+  const after = loadMemoryChecked(path, 300).records;
+  const before = loadMemoryChecked(path, 150).records;
+  const early = before[0];
+  const late = after[0];
+  assert.ok(early?.kind === "failure" && late?.kind === "failure");
+  assert.equal(early.resolvedBy, undefined);
+  assert.equal(late.resolvedBy, "first");
+  assert.ok(Object.isFrozen(after) && Object.isFrozen(late) && Object.isFrozen(late.signature));
+  assert.strictEqual(early.signature, late.signature);
+  assert.strictEqual(before[1], after[1], "unresolved failures need no copy");
+  assert.strictEqual(before[2], after[2], "the fix stays immutable across clocks");
+  assert.strictEqual(loadMemoryChecked(path, 350).records, after);
+});
+
 test("sidecar warm exact is O(hits): positional reads, no full rescan", (t) => {
   const root = mkdtempSync(join(tmpdir(), "rocky-memory-index-warm-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
