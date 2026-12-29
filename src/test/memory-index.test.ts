@@ -4,9 +4,11 @@ import {
   appendFileSync,
   existsSync,
   lstatSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -257,6 +259,65 @@ test("fuzzy equivalence: one representative per fingerprint keeps scores and hit
     knowledgeFull.map((hit) => hit.score),
     knowledgeSingle.map((hit) => hit.score),
   );
+});
+
+test("warm recall reads the current snapshot across writes, rotation, deletion and read errors", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "rocky-memory-query-cache-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const paths = resolveRockyPaths({ ROCKY_HOME: root });
+  const memoryPath = paths.memory;
+  const first = failure("first", "node /repo/quartz/check.js", ["compile failed"], "compile failed", 100);
+  writeLines(memoryPath, [first]);
+  const recall = (query: string) => queryRecall(loadMemoryChecked(memoryPath).records, { query }).map((hit) => hit.failure.id);
+  assert.deepEqual(recall("quartz"), ["first"]);
+  withMemoryTransaction((transaction) => {
+    assert.deepEqual(recall("quartz"), ["first"]);
+    transaction.append(failure("second", "node /repo/crystal/check.js", ["other failure"], "other failure", 200));
+    assert.deepEqual(recall("crystal"), ["second"]);
+  }, paths);
+
+  // A new file can reuse both ID and fingerprint, as can a same-length rewrite.
+  renameSync(memoryPath, join(root, "previous.jsonl"));
+  writeLines(memoryPath, [{ ...first, cmd: "node /repo/zircon/check.js" }]);
+  assert.deepEqual(recall("quartz"), []);
+  assert.deepEqual(recall("zircon"), ["first"]);
+  writeLines(memoryPath, [first]);
+  assert.deepEqual(recall("zircon"), []);
+  assert.deepEqual(recall("quartz"), ["first"]);
+  rmSync(memoryPath);
+  assert.deepEqual(recall("quartz"), []);
+  assert.equal(loadMemoryChecked(memoryPath).complete, true);
+  writeLines(memoryPath, [first]);
+  assert.deepEqual(recall("quartz"), ["first"]);
+  rmSync(memoryPath);
+  mkdirSync(memoryPath);
+  assert.deepEqual(recall("quartz"), []);
+  assert.equal(loadMemoryChecked(memoryPath).coverage.reason, "read-race");
+});
+
+test("warm knowledge search keeps linked reasons separate from recall and the query clock", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "rocky-memory-linked-tokens-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const path = join(root, "memory.jsonl");
+  const first = failure("first", "node /repo/café/run.js", ["compile failed"], "compile failed", 100);
+  writeLines(path, [first, {
+    kind: "rationale", v: 1, id: "reason", ts: 200, cwd: first.cwd, source: "mcp",
+    agent: "generic", rationale_fidelity: "raw", excerpt: "quartz", links: { failureId: first.id },
+  }]);
+  const { records } = loadMemoryChecked(path);
+  assert.ok(getMemoryFingerprintIndex(records));
+  assert.deepEqual(searchKnowledge(records, { query: "quartz", now: 250 }).map((hit) => hit.id), ["first"]);
+  assert.deepEqual(queryRecall(records, { query: "quartz", now: 250 }), []);
+  assert.deepEqual(searchKnowledge(records, { query: "quartz", now: 150 }), []);
+  assert.deepEqual(queryRecall(records, { query: "café" }), queryRecall([...records], { query: "café" }));
+  assert.equal(queryRecall(records, { query: "café" })[0]?.failure.id, "first");
+
+  // A custom provider may mutate a record inside the same array between queries.
+  const mutable = [first];
+  assert.equal(queryRecall(mutable, { query: "café" })[0]?.failure.id, "first");
+  first.cmd = "node /repo/zircon/run.js";
+  assert.deepEqual(queryRecall(mutable, { query: "café" }), []);
+  assert.equal(queryRecall(mutable, { query: "zircon" })[0]?.failure.id, "first");
 });
 
 test("fuzzy fallback: divergent excerpts in one fingerprint family stay findable", () => {

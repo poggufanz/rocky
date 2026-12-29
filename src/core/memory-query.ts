@@ -436,6 +436,48 @@ function fillRetrievalEvidenceTokens(record: FailureRecord, target: Set<string>)
   addRetrievalTokens(record.excerpt, target);
 }
 
+// Only the durable reader publishes a fingerprint index. Its frozen records
+// and signatures remain identical across reads while the byte witness holds.
+// Cache just the expensive base evidence for path-bearing commands. Linked
+// reasons, scores, clock filters and projections still belong to each request.
+interface FailureTokenCache {
+  byRecord: Map<FailureRecord, string>;
+  remaining: number;
+}
+const failureTokenCaches = new WeakMap<readonly MemoryRecord[], FailureTokenCache>();
+
+function failureTokenCache(records: readonly MemoryRecord[]): FailureTokenCache | undefined {
+  if (getMemoryFingerprintIndex(records) === undefined) return undefined;
+  let cache = failureTokenCaches.get(records);
+  if (cache === undefined) {
+    cache = { byRecord: new Map(), remaining: 4 * 1024 * 1024 };
+    failureTokenCaches.set(records, cache);
+  }
+  return cache;
+}
+
+function fillFailureTokens(record: FailureRecord, target: Set<string>, cache: FailureTokenCache | undefined): void {
+  if (cache === undefined || (!record.cmd.includes("/") && !record.cmd.includes("\\"))) {
+    fillRetrievalEvidenceTokens(record, target);
+    return;
+  }
+  const packed = cache.byRecord.get(record);
+  if (packed !== undefined) {
+    target.clear();
+    for (const token of packed.split(" ")) target.add(token);
+    return;
+  }
+  fillRetrievalEvidenceTokens(record, target);
+  // Tokens cannot contain whitespace. Joining two or more makes a compact
+  // string independent of potentially large source substrings. Cap both row
+  // count and total UTF-16 units per snapshot. A miss always uses full evidence.
+  if (target.size < 2 || target.size > 256 || cache.byRecord.size >= 10_000 || cache.remaining <= 0) return;
+  const value = [...target].join(" ");
+  if (value.length > cache.remaining) return;
+  cache.byRecord.set(record, value);
+  cache.remaining -= value.length;
+}
+
 /**
  * Byte-identical retrieval inputs imply byte-identical token bags. Compares
  * only the fields `fillRetrievalEvidenceTokens` reads, without running the
@@ -688,6 +730,7 @@ export function queryRecall(records: readonly MemoryRecord[], input: RecallQuery
   // like the count it replaces, it stays tiny because it is only populated
   // for tokens that intersect the query.
   const documentFrequency = new Map<string, Set<string>>();
+  const failureTokens = failureTokenCache(records);
   const scratchTokens = new Set<string>();
   const candidateSizes = new Uint32Array(candidates.length);
   const candidateIntersections = new Uint32Array(candidates.length);
@@ -731,7 +774,7 @@ export function queryRecall(records: readonly MemoryRecord[], input: RecallQuery
     let intersection = 0;
     let mask = 0;
     let matches: number[] | undefined;
-    fillRetrievalEvidenceTokens(record, scratchTokens);
+    fillFailureTokens(record, scratchTokens, failureTokens);
     const size = scratchTokens.size;
     candidateSizes[candidateIndex] = size;
     for (const token of scratchTokens) {
@@ -1797,10 +1840,12 @@ function rankKnowledge(
     }
     return "";
   };
+  // Unlinked searches already retain an inverted index for subsequent requests.
+  const failureTokens = !canUseLexicalIndex && wants("failure") ? failureTokenCache(records) : undefined;
   const knowledgeTokens = (record: MemoryRecord, target: Set<string>): void => {
     target.clear();
     if (record.kind === "failure") {
-      fillRetrievalEvidenceTokens(record, target);
+      fillFailureTokens(record, target, failureTokens);
       const linked = linkedRationalesByFailure.get(record.id)?.join(" ");
       if (linked) {
         const scratch = new Set<string>();
