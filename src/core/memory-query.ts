@@ -595,13 +595,15 @@ function fixForFailure(index: FixIndex, failure: FailureRecord, now = Date.now()
   if (index.byId.size === 0 && index.byFailureId.size === 0) return undefined;
   const local = confirmedLocalFix(index, failure, now);
   if (local !== undefined) return local;
+  const linked = index.byFailureId.get(failure.id);
+  if (linked === undefined) return undefined;
   // A fix remembered in another directory remains useful for recall and
   // passive hook speech, but it is not a local resolution: the loader leaves
   // `resolvedBy` empty when fix.cwd names a different directory than failure.cwd.
   const failureIdentity = commandIdentity(failure.cmd, { platform: failure.platform ?? "unknown" });
   if (!failureIdentity.reliable) return undefined;
   if (failure.ts > now) return undefined;
-  return index.byFailureId.get(failure.id)?.find((record) => {
+  return linked.find((record) => {
     if (sameCwd(record.cwd, failure.cwd, process.platform) || record.ts < failure.ts || record.ts > now) return false;
     const fixIdentity = commandIdentity(record.cmd, { platform: record.platform ?? "unknown" });
     return fixIdentity.reliable && fixIdentity.value === failureIdentity.value;
@@ -611,6 +613,31 @@ function fixForFailure(index: FixIndex, failure: FailureRecord, now = Date.now()
 export function getFix(records: readonly MemoryRecord[], failure: FailureRecord, now = Date.now()): FixRecord | undefined {
   const unique = uniqueRecords(records);
   return fixForFailure(fixesIndex(unique, now), failure, now);
+}
+
+/**
+ * Walk findByFingerprint's results in reverse file order. A fix on any
+ * sighting takes precedence over even the newest weak association. Build
+ * indexes once for this request only, since callers may supply mutable data.
+ */
+export function recurrenceEvidence(
+  records: readonly MemoryRecord[],
+  occurrences: readonly FailureRecord[],
+  now: number,
+  mode: "fix-only" | "include-possible",
+): { failure: FailureRecord; fix: FixRecord } | { possible: PossibleFix | undefined } {
+  const unique = uniqueRecords(records);
+  const fixes = fixesIndex(unique, now);
+  for (let i = occurrences.length - 1; i >= 0; i -= 1) {
+    const failure = occurrences[i]!;
+    const fix = fixForFailure(fixes, failure, now);
+    if (fix !== undefined) return { failure, fix };
+  }
+  return {
+    possible: mode === "include-possible"
+      ? possibleForOccurrences(occurrences, associationsIndex(unique, now))
+      : undefined,
+  };
 }
 
 /**
@@ -2610,22 +2637,19 @@ function bestPossibleFix(associations: AssociationIndex, failure: FailureRecord)
   };
 }
 
-/**
- * Attach the top weak candidate only when this hit has no confirmed fix.
- * Walks every prior same-fingerprint occurrence newest-first, exactly like
- * `run.ts`'s `speakablePossibleFix` walks `findByFingerprint`'s results, so
- * a candidate attached only to an older occurrence of the same recurring
- * failure still surfaces here instead of being silently dropped because
- * recall's dedup happened to pick a newer occurrence as the representative
- * hit.
- */
-function withPossibleFix(hit: RecallHit, occurrences: readonly FailureRecord[], associations: AssociationIndex): RecallHit {
-  if (hit.fix) return hit;
+/** An older occurrence can carry the only association for this error. */
+function possibleForOccurrences(occurrences: readonly FailureRecord[], associations: AssociationIndex): PossibleFix | undefined {
   for (let index = occurrences.length - 1; index >= 0; index -= 1) {
     const possible = bestPossibleFix(associations, occurrences[index]!);
-    if (possible !== undefined) return { ...hit, possible };
+    if (possible !== undefined) return possible;
   }
-  return hit;
+  return undefined;
+}
+
+function withPossibleFix(hit: RecallHit, occurrences: readonly FailureRecord[], associations: AssociationIndex): RecallHit {
+  if (hit.fix) return hit;
+  const possible = possibleForOccurrences(occurrences, associations);
+  return possible === undefined ? hit : { ...hit, possible };
 }
 
 export function recentUnresolvedFailures(
