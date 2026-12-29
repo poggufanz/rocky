@@ -330,17 +330,14 @@ function writeNotifyRationale(agent: "claude-code" | "codex" | "generic", deps: 
     const words = rationale.trim().split(/\s+/u).filter((w) => w.length > 0);
     if (rationale.trim().length < MIN_RATIONALE_CHARS || words.length < MIN_RATIONALE_WORDS) return;
     const now = deps.now?.() ?? Date.now();
-    try {
-      const recent = loadMemory(paths.memory, now).slice(-3);
-      if (recent.some((r) => r.kind === "rationale" && (r.excerpt ?? "") === rationale.trim())) return;
-    } catch { /* fail open toward recording */ }
-    const cwd = process.cwd();
+    // Deduplication and weak linking can use the same snapshot. The append
+    // still reads the current journal under the writer lock.
     let records: readonly MemoryRecord[] = [];
     try {
       records = loadMemory(paths.memory, now);
-    } catch {
-      records = [];
-    }
+      if (records.slice(-3).some((r) => r.kind === "rationale" && r.excerpt === rationale.trim())) return;
+    } catch { /* fail open toward recording */ }
+    const cwd = process.cwd();
     const links = weakLinkFor(records, now, cwd, now);
     const anchor = captureGitAnchor(cwd, deps.files, deps.git ?? defaultBaselineGit);
     recordRationale({

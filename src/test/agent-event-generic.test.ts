@@ -84,10 +84,17 @@ test("generic agent-event weak-links to the nearest same-cwd failure within the 
   const { recordWatchFailure } = await import("../core/memory.js");
   const failure = recordWatchFailure("npm test", 1, "Error: boom");
   const { agentEvent } = await import("../commands/agent-hook.js");
-  const result = await captureStdout(() => agentEvent("generic", { rationale: "retrying with backoff" }));
+  const { loadMemory, memoryReadMetrics } = await import("../core/memory-read.js");
+  const before = memoryReadMetrics();
+  const result = await captureStdout(() => agentEvent("generic", {
+    rationale: "retrying with backoff",
+    git: () => undefined,
+  }));
+  const after = memoryReadMetrics();
   assert.equal(result.code, 0);
   assert.equal(result.out, "{}");
-  const { loadMemory } = await import("../core/memory-read.js");
+  assert.equal(after.parses - before.parses + after.cacheHits - before.cacheHits, 2,
+    "one snapshot for deduplication and linking, then a fresh read in the write transaction");
   const rec = loadMemory().find(isRationale);
   assert.ok(rec);
   assert.equal(rec?.links?.failureId, failure.id);

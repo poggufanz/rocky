@@ -4,8 +4,8 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { briefCommand, parseBriefArgs } from "../commands/brief.js";
-import { loadMemoryChecked } from "../core/memory-read.js";
+import { briefCommand, linkedBriefRationales, parseBriefArgs } from "../commands/brief.js";
+import { loadMemoryChecked, type RationaleRecord } from "../core/memory-read.js";
 import { readState } from "../core/brief-state.js";
 import { recordWatchFailure } from "../core/memory.js";
 
@@ -343,6 +343,41 @@ test("briefCommand's why annotation prefers the highest-fidelity linked rational
     if (previous === undefined) delete process.env.ROCKY_HOME;
     else process.env.ROCKY_HOME = previous;
   }
+});
+
+test("brief links both kinds of hit in order, breaking ties by time then file order in one pass", () => {
+  const shared: RationaleRecord = {
+    kind: "rationale", id: "shared", v: 1, ts: 3, cwd: "/repo", agent: "human",
+    source: "human", rationale_fidelity: "raw", excerpt: "shared reason",
+    links: { failureId: "f1", fixId: "x1" },
+  };
+  const reasons = [
+    { ...shared, id: "older", ts: 2 },
+    shared,
+    { ...shared, id: "same-time" },
+    { ...shared, id: "newer", ts: 4, links: { fixId: "x2" } },
+    { ...shared, id: "wrong-kind", ts: 5, links: { fixId: "f1", failureId: "x1" } },
+  ];
+  let visits = 0;
+  const history = {
+    *[Symbol.iterator]() {
+      for (const reason of reasons) {
+        visits += 1;
+        yield reason;
+      }
+    },
+  };
+  assert.deepEqual(linkedBriefRationales(history, []), []);
+  assert.equal(visits, 0, "no window hits need no history traversal");
+  const hits = [
+    { kind: "fix", id: "x1" },
+    { kind: "failure", id: "missing" },
+    { kind: "fix", id: "x2" },
+    { kind: "failure", id: "f1" },
+  ] as const;
+  const selected = linkedBriefRationales(history, hits);
+  assert.deepEqual(selected.map((record) => record.id), ["shared", "newer", "shared"]);
+  assert.equal(visits, reasons.length);
 });
 
 test("briefCommand's why annotation truncates a long rationale excerpt at a UTF-8 character boundary, never mid-character", async () => {

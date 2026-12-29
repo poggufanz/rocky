@@ -132,22 +132,45 @@ const RATIONALE_FIDELITY_RANK: ReadonlyMap<RationaleFidelity, number> = new Map(
 ]);
 
 /**
- * Highest-fidelity rationale linked to this failure/fix by id (raw >
- * summary > none), `ts` only as a tie-break inside the same fidelity tier.
- * Undefined when none is linked.
+ * Select annotations in hit order, scanning the enriched journal once.
+ * Keep only IDs in this brief. A reason may link both a failure and a fix.
+ * Higher fidelity wins, then newer time, then first in file order.
  */
-function linkedRationaleFor(records: readonly MemoryRecord[], hit: FailureRecord | FixRecord): RationaleRecord | undefined {
-  let best: RationaleRecord | undefined;
-  for (const record of records) {
-    if (record.kind !== "rationale" || record.links === undefined) continue;
-    const linkedId = hit.kind === "failure" ? record.links.failureId : record.links.fixId;
-    if (linkedId !== hit.id) continue;
-    if (best === undefined) { best = record; continue; }
+export function linkedBriefRationales(
+  records: Iterable<MemoryRecord>,
+  hits: readonly Pick<FailureRecord | FixRecord, "kind" | "id">[],
+): RationaleRecord[] {
+  if (hits.length === 0) return [];
+  const byKind = {
+    failure: new Map<string, RationaleRecord | undefined>(),
+    fix: new Map<string, RationaleRecord | undefined>(),
+  };
+  for (const hit of hits) byKind[hit.kind].set(hit.id, undefined);
+
+  function consider(kind: "failure" | "fix", id: string | undefined, record: RationaleRecord): void {
+    const index = byKind[kind];
+    if (id === undefined || !index.has(id)) return;
+    const best = index.get(id);
+    if (best === undefined) {
+      index.set(id, record);
+      return;
+    }
     const rank = RATIONALE_FIDELITY_RANK.get(record.rationale_fidelity) ?? Number.MAX_SAFE_INTEGER;
     const bestRank = RATIONALE_FIDELITY_RANK.get(best.rationale_fidelity) ?? Number.MAX_SAFE_INTEGER;
-    if (rank < bestRank || (rank === bestRank && record.ts > best.ts)) best = record;
+    if (rank < bestRank || (rank === bestRank && record.ts > best.ts)) index.set(id, record);
   }
-  return best;
+
+  for (const record of records) {
+    if (record.kind !== "rationale" || record.links === undefined) continue;
+    consider("failure", record.links.failureId, record);
+    consider("fix", record.links.fixId, record);
+  }
+  const matches: RationaleRecord[] = [];
+  for (const hit of hits) {
+    const rationale = byKind[hit.kind].get(hit.id);
+    if (rationale !== undefined) matches.push(rationale);
+  }
+  return matches;
 }
 
 export async function briefCommand(argv: readonly string[] = [], cwd = process.cwd()): Promise<number> {
@@ -278,9 +301,8 @@ export async function briefCommand(argv: readonly string[] = [], cwd = process.c
     enriched = undefined;
   }
   if (enriched !== undefined) {
-    for (const hit of [...windowFailuresAndFixes].sort((a, b) => a.ts - b.ts)) {
-      const rationale = linkedRationaleFor(enriched, hit);
-      if (rationale === undefined) continue;
+    windowFailuresAndFixes.sort((a, b) => a.ts - b.ts);
+    for (const rationale of linkedBriefRationales(enriched, windowFailuresAndFixes)) {
       detail(`  why: ${boundedExcerpt(firstLine(rationale.excerpt))} (${rationaleSourceLabel(rationale.source)})`);
     }
     const conceptLines = repeatedConceptLines(buildConceptIndex(enriched, memorySinceTs));
