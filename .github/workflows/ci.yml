@@ -45,12 +45,16 @@ jobs:
         include:
           - os: ubuntu-latest
             node: 18
+            smoke: false
           - os: ubuntu-latest
             node: node
+            smoke: true
           - os: macos-latest
             node: node
+            smoke: false
           - os: windows-latest
             node: node
+            smoke: true
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -60,19 +64,15 @@ jobs:
           node-version: ${{ matrix.node }}
           cache: npm
       - run: npm ci
-      - if: matrix.os != 'windows-latest'
+      - run: npm test
         env:
           ROCKY_RUN_HOOK_SMOKE: ${{ matrix.os == 'ubuntu-latest' && matrix.node == 'node' && '1' || '0' }}
-        run: npm test
-      - if: matrix.os == 'windows-latest'
-        run: npm test
-      - if: matrix.os == 'windows-latest'
-        run: npm test -- check-command check-diff check-pre-push guard-rules cli-process exec run-process watch-command terminal-sanitize-process package-smoke-platform build-pipeline
-      - run: npm pack --dry-run
-      - if: matrix.os == 'ubuntu-latest' && matrix.node == 'node'
+      # The smoke test runs npm pack with prepack enabled, validates the
+      # tarball, then installs it offline. Other lanes still run prepack.
+      - if: matrix.smoke
         run: npm run package:smoke
-      - if: matrix.os == 'windows-latest'
-        run: npm run package:smoke
+      - if: ${{ !matrix.smoke }}
+        run: npm pack --dry-run
       - if: matrix.os == 'ubuntu-latest' && matrix.node == 'node'
         run: npm run release:check -- --truth-only --report "${{ runner.temp }}/rocky-release-check.md"
 

@@ -10,6 +10,19 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 const packageRoot = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 const supportUrl = pathToFileURL(join(packageRoot, "scripts", "package-smoke-support.mjs")).href;
 
+test("each Node lane runs the full suite once and checks one package build", () => {
+  const workflow = readFileSync(join(packageRoot, ".github", "workflows", "ci.yml"), "utf8");
+  const job = workflow.slice(workflow.indexOf("  test:"), workflow.indexOf("  rust:"));
+  assert.deepEqual(job.match(/run: npm test.*/gu), ["run: npm test"]);
+  const lanes = [...job.matchAll(/- os: (\S+)\s+node: (\S+)\s+smoke: (true|false)/gu)];
+  assert.deepEqual(lanes.map((match) => match.slice(1)), [
+    ["ubuntu-latest", "18", "false"], ["ubuntu-latest", "node", "true"],
+    ["macos-latest", "node", "false"], ["windows-latest", "node", "true"],
+  ]);
+  assert.match(job, /if: matrix\.smoke\s+run: npm run package:smoke/u);
+  assert.match(job, /if: \$\{\{ !matrix\.smoke \}\}\s+run: npm pack --dry-run/u);
+});
+
 interface CommandInvocation {
   file: string;
   args: string[];
