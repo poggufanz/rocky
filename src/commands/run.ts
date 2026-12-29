@@ -22,11 +22,10 @@ import {
   resolveFixOnSuccess,
   type ResolveFixOptions,
   type ResolveFixResult,
-  type FailureRecord,
   type MemoryRecord,
 } from "../core/memory.js";
 import { CLOCK_SKEW_MS, linkBasisRank, loadMemoryChecked, tailReadable, type AgentStamp, type MemoryCoverage } from "../core/memory-read.js";
-import { findByFingerprint, fixFromElsewhere, getFix, LINK_WINDOW_MS, possibleFixesForFailure, type PossibleFix } from "../core/memory-query.js";
+import { findByFingerprint, fixFromElsewhere, LINK_WINDOW_MS, recurrenceEvidence } from "../core/memory-query.js";
 import { prepareLaneOneNote, type PreparedLaneOneNote } from "./attempt-note-lane.js";
 import { ago, detail, gapSpan, isVerbose, phrase, say } from "../ui/rocky.js";
 import { safeTerminalLine } from "../ui/sanitize.js";
@@ -115,9 +114,9 @@ export function speakFailureMemory(
       : scope.linesSkipped
         ? `Same error as before, first recorded ${ago(first.ts)} in the records read.`
         : `Same error as before, first recorded ${ago(first.ts)}.`);
-    const withFix = [...previous].reverse().find((f) => getFix(memory, f, now));
-    if (withFix) {
-      const fix = getFix(memory, withFix, now)!;
+    const evidence = recurrenceEvidence(memory, previous, now, "include-possible");
+    if ("fix" in evidence) {
+      const { failure: withFix, fix } = evidence;
       // The recurrence match above is a stderr-signature fingerprint (see
       // `fingerprint()`): when stderr carries signature lines, the hash is
       // derived from those lines alone, never from `cmd` — so it can pair
@@ -164,7 +163,7 @@ export function speakFailureMemory(
       }
       if (!sameCommand) say("Try that command?");
     } else {
-      const candidate = speakablePossibleFix(memory, previous, now);
+      const candidate = evidence.possible;
       if (candidate) {
         say(partial
           ? "No confirmed fix in the records read. After that error, you ran:"
@@ -193,23 +192,6 @@ export function speakFailureMemory(
         ? `New error recorded (exit code ${exitCode}). No match in the records read.`
         : `New error recorded (exit code ${exitCode}).`);
   }
-}
-
-/**
- * Search prior sightings of this same recurring failure, most recent first,
- * for the top weak `AssociationRecord` candidate. Mirrors
- * the `withFix` search above it so the two evidence classes cannot drift.
- */
-function speakablePossibleFix(
-  memory: MemoryRecord[],
-  previous: readonly FailureRecord[],
-  now: number,
-): PossibleFix | undefined {
-  for (const failure of [...previous].reverse()) {
-    const candidate = possibleFixesForFailure(memory, failure, now)[0];
-    if (candidate) return candidate;
-  }
-  return undefined;
 }
 
 /** cmd.exe's English rejection text. Another locale words it differently and gets silence, not a guess. */

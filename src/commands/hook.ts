@@ -50,7 +50,7 @@ import {
   type MemoryRecord,
 } from "../core/memory.js";
 import { loadMemoryChecked, tailReadable, type MemoryCoverage } from "../core/memory-read.js";
-import { findByFingerprint, fixFromElsewhere, getFix } from "../core/memory-query.js";
+import { findByFingerprint, fixFromElsewhere, recurrenceEvidence } from "../core/memory-query.js";
 import { prepareLaneOneNote, type PreparedLaneOneNote } from "./attempt-note-lane.js";
 import {
   atomicWriteBytesIfUnchanged,
@@ -227,9 +227,9 @@ export function hookFail(cmd: string, exitCode: number, cwd: string): number {
     const previous = findByFingerprint(memory.records, fp, now);
     if (previous.length === 0) return 0; // first time: the hook stays quiet
 
-    const withFix = [...previous].reverse().find((f) => getFix(memory.records, f, now));
-    if (withFix) {
-      const fix = getFix(memory.records, withFix, now)!;
+    const evidence = recurrenceEvidence(memory.records, previous, now, "fix-only");
+    if ("fix" in evidence) {
+      const { failure: withFix, fix } = evidence;
       // The recurrence match above is a coarse, masked fingerprint on `cmd`
       // (no stderr reaches a detached hook handler) — it can pair the current
       // failure with a past one whose literal command differs (a masked

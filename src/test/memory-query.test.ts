@@ -8,6 +8,7 @@ import {
   createMemoryQueries,
   fetchRecord,
   findByFingerprint,
+  recurrenceEvidence,
   possibleFixesForFailure,
   queryRecall,
   queryRecentFailures,
@@ -44,6 +45,26 @@ const tripleA: TripleRecord = {
     truncatedFiles: 0,
   },
 };
+
+test("recurrence preserves file order, weak evidence policy and fix precedence across calls", () => {
+  const first = { ...failureA, ts: 200, resolvedBy: "first-fix" };
+  const last = { ...failureA, id: "last", ts: 100, resolvedBy: "last-fix" };
+  const occurrences = [first, last];
+  const weak: AssociationRecord = {
+    kind: "association", id: "weak", ts: 300, cmd: "npm run retry", cwd: first.cwd,
+    candidateFailureIds: [last.id], links: [],
+  };
+  const history: MemoryRecord[] = [...occurrences, weak, { ...weak, cmd: "duplicate", ts: 350 }];
+  assert.deepEqual(recurrenceEvidence(history, occurrences, 400, "fix-only"), { possible: undefined });
+  assert.deepEqual(recurrenceEvidence(history, occurrences, 400, "include-possible"), {
+    possible: { cmd: weak.cmd, ts: 300, cwd: weak.cwd, fromElsewhere: false, basis: "unknown" },
+  });
+  const earlierFix = { ...fixA, id: first.resolvedBy, cmd: first.cmd, ts: 300 };
+  const laterFix = { ...fixA, id: last.resolvedBy, cmd: last.cmd, failureIds: [last.id], ts: 500 };
+  history.push(earlierFix, laterFix);
+  assert.deepEqual(recurrenceEvidence(history, occurrences, 400, "include-possible"), { failure: first, fix: earlierFix });
+  assert.deepEqual(recurrenceEvidence(history, occurrences, 500, "fix-only"), { failure: last, fix: laterFix });
+});
 
 test("queryStats applies cwd consistently", () => {
   assert.deepEqual(queryStats(records), {
@@ -1298,7 +1319,7 @@ test("queryRecall attaches the top possible fix only when the hit has no confirm
 // dedup picks the *newest* occurrence as the hit, but the only association
 // candidate is linked to an *older* occurrence of the identical (canonical)
 // fingerprint — exactly the case run/watch already surface via
-// `findByFingerprint` + `speakablePossibleFix`. It fails under the old
+// `findByFingerprint` + `recurrenceEvidence`. It fails under the old
 // hit.failure-only search and passes once recall walks occurrences the same
 // way.
 test("queryRecall surfaces a possible fix linked to an older same-fingerprint occurrence, matching run/watch's newest-first walk", () => {

@@ -62,6 +62,34 @@ test("run records a started child that exits 127", async (t) => {
   }
 });
 
+test("recurring failures find older evidence without rescanning the journal per sighting", () => {
+  const cwd = process.cwd();
+  const cmd = "node check.js";
+  const fingerprint = "recurring-error";
+  let idReads = 0;
+  const failures = Array.from({ length: 128 }, (_, index) => ({
+    kind: "failure" as const, get id() { idReads += 1; return String(index); },
+    ts: 100 + index, cwd, cmd, exitCode: 1, fingerprint, signature: ["error"], excerpt: "error",
+  }));
+  const association = {
+    kind: "association" as const, id: "a1", ts: 400, cwd, cmd: "node retry.js",
+    candidateFailureIds: ["0"], links: [],
+  };
+  const original = process.stderr.write;
+  let output = "";
+  process.stderr.write = ((chunk: string | Uint8Array) => { output += String(chunk); return true; }) as typeof process.stderr.write;
+  try {
+    speakFailureMemory([...failures, association], fingerprint, cmd, 1, cwd,
+      { historyMayStartEarlier: false, linesSkipped: false }, 500);
+  } finally {
+    process.stderr.write = original;
+  }
+  assert.match(output, NO_CONFIRMED_FIX);
+  assert.match(output, /node retry\.js/);
+  // A few linear passes are fine. Timing assertions would depend on CI load.
+  assert.ok(idReads <= failures.length * 12, `read ${idReads} failure IDs for ${failures.length} sightings`);
+});
+
 test("run speech discloses cross-directory fix as possible, never strong", () => {
   const failureCwd = join(tmpdir(), "rocky-run-failure");
   const fixCwd = join(tmpdir(), "rocky-run-fix");
