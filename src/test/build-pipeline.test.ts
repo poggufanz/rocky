@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { spawnSync } from "node:child_process";
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
@@ -97,4 +97,32 @@ test("benchmark CI builds once and runs the same checks as standalone benchmarks
     assert.match(scripts[name], /^node /u);
     assert.match(options, /--silent\b/u, "npm banners would corrupt JSON scorecards");
   }
+});
+
+test("memory fixture chunks count UTF-8 bytes and flush whole records and the final tail", async () => {
+  const url = pathToFileURL(join(repoRoot, "scripts", "benchmark-memory-writer.mjs")).href;
+  const { createFixtureWriter } = await import(url) as {
+    createFixtureWriter(write: (value: Buffer) => void): {
+      append(record: string): void;
+      flush(): void;
+      readonly bytes: number;
+    };
+  };
+  const chunks: Buffer[] = [];
+  const writer = createFixtureWriter((chunk) => chunks.push(chunk));
+  const multibyte = `${JSON.stringify("猫é")}\n`;
+  const head = `${JSON.stringify("x".repeat(64 * 1024 - Buffer.byteLength(multibyte) - 3))}\n`;
+  const oversized = `${JSON.stringify("a".repeat(64 * 1024))}\n`;
+  writer.append(head);
+  assert.equal(chunks.length, 0);
+  assert.equal(writer.bytes, Buffer.byteLength(head));
+  writer.append(multibyte);
+  assert.deepEqual(chunks, [Buffer.from(head + multibyte)]);
+  writer.append(oversized);
+  writer.append(multibyte);
+  assert.equal(chunks.length, 2);
+  writer.flush();
+  writer.flush();
+  assert.deepEqual(chunks, [Buffer.from(head + multibyte), Buffer.from(oversized), Buffer.from(multibyte)]);
+  assert.equal(writer.bytes, Buffer.byteLength(head + multibyte + oversized + multibyte));
 });
