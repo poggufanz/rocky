@@ -15,6 +15,16 @@ test("CI invokes the shared release-truth gate without a version literal", () =>
   assert.doesNotMatch(workflow, /0\.5\.0/);
 });
 
+test("CI runs once per PR revision and keeps main, tags and manual runs independent", () => {
+  const workflow = readFileSync(join(repoRoot, ".github", "workflows", "ci.yml"), "utf8");
+  const triggers = workflow.slice(workflow.indexOf("on:"), workflow.indexOf("permissions:"));
+  assert.match(triggers, /^  push:\s+branches: \[main\]\s+tags: \["\*\*"\]/mu);
+  assert.match(triggers, /^  pull_request: *\r?$/mu);
+  assert.match(triggers, /^  workflow_dispatch: *\r?$/mu);
+  assert.match(workflow, /group: .*github\.event\.pull_request\.number \|\| github\.run_id/u);
+  assert.match(workflow, /cancel-in-progress: \$\{\{ github\.event_name == 'pull_request' \}\}/u);
+});
+
 test("copy-assets copies only LF shell assets through Node", (t) => {
   const root = mkdtempSync(join(tmpdir(), "rocky assets "));
   t.after(() => rmSync(root, { recursive: true, force: true }));

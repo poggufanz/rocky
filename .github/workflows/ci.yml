@@ -2,10 +2,19 @@ name: CI
 
 on:
   push:
+    branches: [main]
+    tags: ["**"]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
+
+# A new PR revision replaces the previous one. Every push to main, tag
+# and requested branch run keeps its own result for release verification.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   pr-guard:
