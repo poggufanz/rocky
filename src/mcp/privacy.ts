@@ -698,6 +698,19 @@ function projectLifecycleState(
 }
 
 /**
+ * A rule the owner stated about no file has no code to be anchored to. Calling
+ * it `unanchored` read as doubt about the owner, so its anchor status is left out.
+ */
+function projectAnchorStatus(
+  tier: RationaleTier | undefined,
+  anchorStatus: AnchorStatus,
+  files: readonly string[] | undefined,
+): { anchorStatus?: AnchorStatus } {
+  const names = files !== undefined && files.length > 0;
+  return tier === "human" && anchorStatus === "unanchored" && !names ? {} : { anchorStatus };
+}
+
+/**
  * Who stands behind a reason, in neutral third person for an agent reader:
  * derived from read-time tier, lifecycle state, anchor verification status, and
  * citation presence, never from a stored field. Retired, superseded, and
@@ -755,7 +768,8 @@ export interface ProjectedRelatedRationale extends ProjectedWhyRationale {
 export interface ProjectedRepoIndexEntry {
   id: string;
   tier: RationaleTier;
-  anchorStatus: AnchorStatus;
+  /** Absent for an owner rule that names no file. */
+  anchorStatus?: AnchorStatus;
   attribution: RationaleAttribution;
   files: string[];
   summary: string;
@@ -807,7 +821,7 @@ export function projectRepoIndex(
     repoIndex.push({
       id: projectedId,
       tier: entry.tier,
-      anchorStatus: entry.anchorStatus,
+      ...projectAnchorStatus(entry.tier, entry.anchorStatus, entry.files),
       attribution: rationaleAttribution(entry.tier, entry.anchorStatus, entry.anchoredPropose === true, entry.lifecycle),
       files: projectRelativePathArray(canonicalNamedFiles(entry.files), exposure, `${at}.files`, truncation),
       summary: projectText(entry.summary, exposure, `${at}.summary`, truncation),
@@ -1671,7 +1685,7 @@ export function projectKnowledgeHits(
       ...(complete === undefined ? {} : { complete }),
       ...(coverageStatus === undefined ? {} : { coverageStatus }),
       ...(hit.tier === undefined ? {} : { tier: hit.tier, attribution: rationaleAttribution(hit.tier, hit.anchorStatus, hit.anchoredPropose === true, hit.lifecycle) }),
-      ...(hit.anchorStatus === undefined ? {} : { anchorStatus: hit.anchorStatus }),
+      ...(hit.anchorStatus === undefined ? {} : projectAnchorStatus(hit.tier, hit.anchorStatus, filesCovered)),
       ...(hit.evidence === undefined ? {} : {
         evidence: {
           status: hit.evidence.status,
@@ -1839,7 +1853,7 @@ function projectRationaleRecord(
       ? {}
       : {
           tier: standing.tier,
-          anchorStatus: standing.status,
+          ...projectAnchorStatus(standing.tier, standing.status, rationale.files),
           hidden: standing.hidden,
           lifecycle: projectLifecycleState(standing.lifecycle, "record.lifecycle", truncation, sanitizeIds),
           attribution: rationaleAttribution(standing.tier, standing.status, isAnchoredPropose(rationale), standing.lifecycle),

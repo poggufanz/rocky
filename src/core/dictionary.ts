@@ -113,6 +113,8 @@ export interface RepoInvariantIndexEntry {
   exclusiveWarning?: true;
   /** Internal only (never serialized to wire JSON): true for code-cited `propose` records. */
   anchoredPropose?: boolean;
+  /** Internal only (never serialized to wire JSON): `summary` is not the whole reason. */
+  summaryClipped?: true;
   /** Internal only (never serialized to wire JSON): lets `includeAll` label retired and superseded notes. */
   lifecycle?: LifecycleState;
 }
@@ -124,7 +126,7 @@ export interface DiscoveryResult {
 }
 export interface RepoOverviewResult {
   repoIndex: RepoInvariantIndexEntry[];
-  /** Active reasons a person recorded without naming a file. They come first in `repoIndex`. */
+  /** Active reasons a person recorded or accepted that name no file. They come first in `repoIndex`. */
   ownerRules: number;
   /** How many of them `repoIndex` holds. */
   ownerRulesListed: number;
@@ -490,8 +492,8 @@ export function discoverRepoOverview(
       const lc = lifecycle.get(record.id);
       if (record.excerpt.trim().length > 0 && !lc?.retired && !lc?.promoted && lc?.supersededBy === undefined) {
         unscopedRationales += 1;
-        // The owner's own words need no file to be a rule here.
-        if (record.source === "human") candidates.push(record);
+        // Words the owner wrote or accepted need no file to be a rule here.
+        if (record.source === "human" || lc?.accepted) candidates.push(record);
       }
       continue;
     }
@@ -570,13 +572,15 @@ export function discoverRepoOverview(
     .slice(0, repoIndexLimit)
     .map(({ record, standing, allFiles }) => {
       const single = record.excerpt.replace(/\s+/gu, " ").trim();
-      if (single.length > MAX_REPO_INDEX_SUMMARY_CHARS) summaryTruncated = true;
+      const clipped = single.length > MAX_REPO_INDEX_SUMMARY_CHARS;
+      if (clipped) summaryTruncated = true;
       return {
         id: record.id,
         tier: standing.tier,
         anchorStatus: standing.status,
         files: allFiles ?? record.files ?? [],
         summary: compactSummary(record.excerpt),
+        ...(clipped ? { summaryClipped: true as const } : {}),
         ...(standing.invariantId === undefined ? {} : { invariantId: standing.invariantId }),
         ...(standing.exclusiveWarning && standing.tier === "candidate" ? { exclusiveWarning: true as const } : {}),
         ...(record.source === "propose" && (record.citations?.length ?? 0) > 0 ? { anchoredPropose: true } : {}),

@@ -124,6 +124,8 @@ pub fn run_node_cli_with_stdin(
         .env("ROCKY_HOME", rocky_home)
         .env_remove("ROCKY_AGENT_SESSION")
         .env_remove("ROCKY_WRAPPED_AGENT")
+        // No terminal here: tell the CLI a person confirmed this in Rocky Desk.
+        .env("ROCKY_DESK_ACTION", "1")
         .stdin(if stdin_bytes.is_some() {
             Stdio::piped()
         } else {

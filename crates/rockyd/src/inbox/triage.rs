@@ -367,6 +367,8 @@ fn run_node_cli(
         // Strip agent session markers so human desktop actions pass human-only guards.
         .env_remove("ROCKY_AGENT_SESSION")
         .env_remove("ROCKY_WRAPPED_AGENT")
+        // No terminal here: tell the CLI a person confirmed this in Rocky Desk.
+        .env("ROCKY_DESK_ACTION", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

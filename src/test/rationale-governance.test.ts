@@ -2650,7 +2650,8 @@ describe("MCP overview mode and P0 hardening", () => {
       const customFetch = (await customLoaderReg.call("fetch_record", { id: "r-custom-forged" }, signal)).structuredContent as {
         record: { anchorStatus?: string };
       };
-      assert.equal(customFetch.record.anchorStatus, "unanchored");
+      // Not "stale": the forged marker was dropped. An owner note without a file carries no anchor status.
+      assert.equal(customFetch.record.anchorStatus, undefined);
     } finally {
       process.chdir(prevCwd);
       if (prevHome === undefined) delete process.env.ROCKY_HOME;
