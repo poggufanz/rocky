@@ -104,6 +104,26 @@ function rebuildSidecarForTest(memoryPath: string): boolean {
   });
 }
 
+test("time-specific fix views share immutable byte offsets and preserve the writer's positions", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "rocky-offset-snapshot-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const path = join(root, "memory.jsonl");
+  const first = failure("failed", "npm test", ["échec"], "échec", 100);
+  const fix = { kind: "fix" as const, id: "fixed", ts: 200, cwd: first.cwd, cmd: first.cmd, failureIds: [first.id] };
+  const other = failure("other", "npm test", ["other"], "other", 120);
+  writeLines(path, [first, fix, other]);
+  const before = loadMemoryChecked(path, 150).records;
+  const after = loadMemoryChecked(path, 250).records;
+  const offsets = getMemoryRecordOffsets(before);
+  const second = Buffer.byteLength(JSON.stringify(first)) + 1;
+  assert.deepEqual(offsets, [0, second, second + Buffer.byteLength(JSON.stringify(fix)) + 1]);
+  assert.ok(Object.isFrozen(offsets));
+  assert.strictEqual(getMemoryRecordOffsets(after), offsets);
+  assert.deepEqual(getMemoryFingerprintIndex(after)?.byFp.get(other.fingerprint), [2]);
+  assert.equal(rebuildSidecarForTest(path), true);
+  assert.deepEqual(findByFingerprintOnDisk(other.fingerprint, path).hits.map((hit) => hit.id), ["other"]);
+});
+
 test("sidecar warm exact is O(hits): positional reads, no full rescan", (t) => {
   const root = mkdtempSync(join(tmpdir(), "rocky-memory-index-warm-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
