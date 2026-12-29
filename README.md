@@ -140,7 +140,7 @@ Stated-rationale evidence arrives through four lanes, ranked by fidelity:
 | `log-thinking` | Claude Code or DSH session logs, when a thinking block exists | raw |
 | `log-response` | Claude Code session logs' response text, when no thinking block exists | summary |
 | `notify` | Any agent calling `rocky hook agent-event <adapter> --rationale "<text>"` | summary |
-| `human` | You, via `rocky why --add "<text>" [--files a.ts,b.ts]` | summary |
+| `human` | You at a terminal, via `rocky why --add "<text>" [--files a.ts,b.ts]`; without one it is recorded as `notify` | summary |
 
 An unlinked file has no rationale evidence yet; that is a first-class honest state, not a gap Rocky papers over. The DSH log adapter needs Node 22.15 or newer at runtime for built-in zstd support — on an older Node it feature-detects the gap, skips DSH logs, and discloses that instead of guessing. For Claude Code, `rocky setup --agent-hooks` installs the advisory PreToolUse hook by default (`rocky hook gate-event claude-code`): it prints `{}` or an `additionalContext` note (prompt clarity or failure-cycle) and never denies an edit. Opt out at install with `--no-rationale-gate`.
 

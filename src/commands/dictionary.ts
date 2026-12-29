@@ -18,7 +18,7 @@ import { isCompleteMemoryCoverage, isLifecycleRationaleSource, isOperationalMemo
 import type { ProposalInput } from "../core/rule-gate.js";
 import { recordProposal, type ProposalOutcome } from "./propose-rule.js";
 import { recordRationale } from "../core/memory.js";
-import { AGENT_SESSION_ENV, agentStampFromEnv, sanitizeSessionId } from "../core/agent-session.js";
+import { AGENT_SESSION_ENV, agentStampFromEnv, sanitizeSessionId, personPresent } from "../core/agent-session.js";
 import { headCommit } from "../listening/git-map.js";
 import { LINK_WINDOW_MS, MAX_WHY_RECORDS, whyFile, whyFileEvidence, whyFilePathRelation } from "../core/memory-query.js";
 import type { MemoryCoverage, MemoryRecord, RationaleLinks, RationaleRecord, RationaleSource } from "../core/memory-read.js";
@@ -89,6 +89,8 @@ export interface DictionaryCommandDeps {
   now?: number;
   gitDiff?: (options: GitDiffOptions) => GitDiffResult | undefined;
   cards?: (file: string) => CardsForFile;
+  /** False when no person is at a terminal. The CLI always sets it; in-process callers are trusted. */
+  interactive?: boolean;
 }
 
 interface Sinks {
@@ -782,7 +784,13 @@ function parseWhyAddArgs(args: readonly string[]): { text: string; files?: strin
  * Usage errors throw `CliUsageError` before memory is read or written; the
  * `index.ts` call site reports them with exit 2.
  */
-function whyAdd(args: readonly string[], speak: (line: string) => void, records: () => MemoryRecord[], now: number): number {
+function whyAdd(
+  args: readonly string[],
+  speak: (line: string) => void,
+  records: () => MemoryRecord[],
+  now: number,
+  interactive: boolean,
+): number {
   const { text, files } = parseWhyAddArgs(args);
   if (!text) {
     speak('Missing reason text. Example: rocky why --add "some reason".');
@@ -793,8 +801,10 @@ function whyAdd(args: readonly string[], speak: (line: string) => void, records:
   // links only when no file was named.
   const links = files === undefined ? newestLinkTarget(records(), cwd, now) : undefined;
   // Inside an agent session the text may come from the agent, not the human:
-  // record it as an unreviewed notify candidate under that agent.
-  const agent = whyAddAgent(process.env);
+  // record it as an unreviewed notify candidate under that agent. Without a
+  // terminal nobody can be shown to have typed it, so it is a candidate too.
+  const session = whyAddAgent(process.env);
+  const agent = session ?? (interactive ? undefined : "generic");
   const anchors = captureFileAnchors(cwd, files);
   const base = files === undefined ? undefined : headCommit(cwd);
   const stored = recordRationale({
@@ -807,7 +817,10 @@ function whyAdd(args: readonly string[], speak: (line: string) => void, records:
   // The bounding rules can drop a legitimate path (`app/(auth)/page.tsx`), so
   // this line states only what was kept, never that a path was bad.
   const noFile = files !== undefined && stored.files === undefined;
-  if (agent !== undefined) {
+  if (agent !== undefined && session === undefined) {
+    speak(`No terminal was attached, so the reason was recorded as an unreviewed candidate.${noFile ? " No file was kept." : ""}`);
+    speak(`To make it your rule, run this in a terminal: rocky why --accept ${stored.id}`);
+  } else if (agent !== undefined) {
     speak(`Reason recorded under agent session as unreviewed candidate.${noFile ? " No file was kept." : ""}`);
   } else {
     speak(noFile ? "Reason recorded. No file was kept." : "Reason recorded as stated by you.");
@@ -1124,12 +1137,17 @@ function whyLifecycle(
   flag: LifecycleFlag,
   args: readonly string[],
   sinks: Pick<Sinks, "speak" | "support" | "records" | "coverage">,
+  interactive: boolean,
 ): number {
   const { speak, support } = sinks;
   const parsed = parseLifecycleArgs(flag, args);
   // Same fail-closed guard as `why --add`: any agent session, even a malformed one, is not a human.
   if (whyAddAgent(process.env) !== undefined) {
     speak("Only a human can change the status of a recorded reason.");
+    return 1;
+  }
+  if (!personPresent(interactive, process.env)) {
+    speak("Only a human can change the status of a recorded reason. Run this in a terminal.");
     return 1;
   }
   const memory = sinks.records();
@@ -1386,8 +1404,9 @@ function sayChangeCards(
 
 export function why(argv: string[], deps: DictionaryCommandDeps = {}): number {
   const { speak, support, records, coverage } = resolve(deps);
+  const interactive = deps.interactive ?? true;
   if (argv[0] === "--add") {
-    return whyAdd(argv.slice(1), speak, records, deps.now ?? Date.now());
+    return whyAdd(argv.slice(1), speak, records, deps.now ?? Date.now(), interactive);
   }
   if (argv[0] === "--propose") {
     return whyPropose(argv.slice(1), { speak, support, records, coverage }, deps.now ?? Date.now());
@@ -1400,7 +1419,7 @@ export function why(argv: string[], deps: DictionaryCommandDeps = {}): number {
     );
   }
   if (argv[0] === "--retire" || argv[0] === "--accept" || argv[0] === "--supersede") {
-    return whyLifecycle(argv[0], argv.slice(1), { speak, support, records, coverage });
+    return whyLifecycle(argv[0], argv.slice(1), { speak, support, records, coverage }, interactive);
   }
   let path: string;
   let showDiff = false;

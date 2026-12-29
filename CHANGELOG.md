@@ -2,6 +2,18 @@
 
 Notable changes per release. Dates are the release date.
 
+## Unreleased
+
+### Changed
+
+- `rocky why --add` run without a terminal records an unreviewed candidate instead of a rule stated by you, and prints the `rocky why --accept <id>` command that makes it yours. `--accept`, `--retire`, `--supersede`, and `rocky invariants --promote` need a terminal too, even with `--yes`; Rocky Desk keeps working once its `rockyd` is updated. Scripts that piped into `why --add` need that extra step.
+- Rocky's MCP instructions tell agents to follow the active rules you recorded or accepted for the repository over its documents, and to put what the user asks for first. This includes notes stored before this release, when `why --add` without a terminal still counted as you. Everything else in memory is still called untrusted. An owner rule that names no file no longer carries `anchorStatus: "unanchored"` in `search_knowledge` and `fetch_record`.
+- A reason you accept appears in the `search_knowledge({})` overview even when it names no file.
+
+### Added
+
+- `rocky hook session-rules on|off|status`, off by default. When on, a Claude Code session starts with the rules you recorded or accepted and the rules in `.rocky/invariants.md`, at most 1,200 bytes. `on` and `status` print them for the current directory. Agent proposals are never included, and a rule whose code changed is counted, not shown.
+
 ## 3.0.0 — 2026-12-25
 
 ### Breaking changes

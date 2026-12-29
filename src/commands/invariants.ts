@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { lstatSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { evaluateRationaleStanding, foldRationaleLifecycle, readSafePrefix, type CachedFileRead } from "../core/anchor-status.js";
-import { AGENT_SESSION_ENV, agentStampFromEnv, sanitizeSessionId } from "../core/agent-session.js";
+import { AGENT_SESSION_ENV, agentStampFromEnv, personPresent, sanitizeSessionId } from "../core/agent-session.js";
 import { runGit } from "../core/exec.js";
 import {
   findGitRootInProcess,
@@ -34,6 +34,8 @@ export interface InvariantsDeps {
   /** Confirmation port; undefined means no terminal can answer. */
   prompt?: () => PromptPort | undefined;
   now?: number;
+  /** False when no person is at a terminal. The CLI always sets it; in-process callers are trusted. */
+  interactive?: boolean;
 }
 
 export async function invariantsCommand(
@@ -189,6 +191,10 @@ async function confirmed(yes: boolean, deps: InvariantsDeps): Promise<boolean | 
 async function promoteCommand(id: string, yes: boolean, cwd: string, deps: InvariantsDeps): Promise<number> {
   if (agentSession(process.env)) {
     say("Only a human can promote a recorded reason.");
+    return 1;
+  }
+  if (!personPresent(deps.interactive ?? true, process.env)) {
+    say("Only a human can promote a recorded reason. Run this in a terminal.");
     return 1;
   }
   const root = findGitRootInProcess(cwd);

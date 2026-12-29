@@ -262,7 +262,10 @@ usage:
                             always exits 0.
   rocky hook session-start claude-code
                             private SessionStart endpoint; records the session id
-                            for rocky run; stdout is always {}.
+                            for rocky run; prints {} unless session rules are on.
+  rocky hook session-rules on|off|status
+                            start Claude Code sessions with the rules you recorded
+                            and .rocky/invariants.md; off by default.
   rocky hook tool-result claude-code
                             private Bash/PowerShell result endpoint; records unwrapped
                             agent failures and fixes; stdout is always {}.
@@ -320,6 +323,7 @@ type HookRequest =
   | { kind: "gate-event"; vendor: string }
   | { kind: "listen-event"; harnessId: string; surface: string }
   | { kind: "session-start"; vendor: "claude-code" }
+  | { kind: "session-rules"; action: "on" | "off" | "status" }
   | { kind: "tool-result"; vendor: "claude-code" }
   | { kind: "note-expectation" }
   | { kind: "propose-rule" };
@@ -472,6 +476,12 @@ function parseHookArgs(argv: readonly string[]): HookRequest {
       return { kind: "session-start", vendor };
     }
   }
+  if (subcommand === "session-rules") {
+    const [action, ...extra] = rest;
+    if ((action === "on" || action === "off" || action === "status") && extra.length === 0) {
+      return { kind: "session-rules", action };
+    }
+  }
   if (subcommand === "tool-result") {
     const [vendor, ...extra] = rest;
     if (vendor === "claude-code" && extra.length === 0) {
@@ -486,7 +496,7 @@ function parseHookArgs(argv: readonly string[]): HookRequest {
   }
   throw new CliUsageError(
     "hook needs one known subcommand",
-    "rocky hook install|uninstall|status|agent-event claude-code|codex|gemini-cli|opencode|pi|omp|cursor|copilot-cli|vscode|antigravity|generic|gate-event <vendor>|listen-event <harnessId> --surface <surface>|session-start claude-code|tool-result claude-code|note-expectation|propose-rule",
+    "rocky hook install|uninstall|status|agent-event claude-code|codex|gemini-cli|opencode|pi|omp|cursor|copilot-cli|vscode|antigravity|generic|gate-event <vendor>|listen-event <harnessId> --surface <surface>|session-start claude-code|session-rules on|off|status|tool-result claude-code|note-expectation|propose-rule",
   );
 }
 
@@ -632,14 +642,23 @@ async function runJsonStdinHook(spec: JsonStdinHookSpec): Promise<number> {
   return 0;
 }
 
-/** `rocky hook session-start claude-code`: read stdin, record session id, print {}, always exit 0. */
+/**
+ * `rocky hook session-start claude-code`: read stdin, record session id, print {}, always exit 0.
+ * With session rules on, the output carries the owner's rules instead of {}.
+ */
 function runSessionStart(): Promise<number> {
   return runJsonStdinHook({
     load: async () => {
       const { SESSION_START_STDIN_CAP_BYTES, sessionStartHook } = await import("./commands/session-start-hook.js");
       return {
         maxBytes: SESSION_START_STDIN_CAP_BYTES,
-        handle: (bytes) => sessionStartHook(bytes, process.env),
+        handle: async (bytes) => {
+          const recorded = sessionStartHook(bytes, process.env);
+          const { sessionRulesEnabled } = await import("./core/session-rules-switch.js");
+          const { resolveRockyPaths } = await import("./core/state-paths.js");
+          if (!sessionRulesEnabled(process.env, resolveRockyPaths().home)) return recorded;
+          return (await import("./commands/session-rules.js")).sessionRulesResponse(bytes, process.env);
+        },
       };
     },
     onReadError: "use-bytes",
@@ -846,7 +865,7 @@ async function main(): Promise<number> {
       case "journal":
         return (await import("./commands/journal.js")).journalCommand(rest);
       case "invariants":
-        return await (await import("./commands/invariants.js")).invariantsCommand(rest);
+        return await (await import("./commands/invariants.js")).invariantsCommand(rest, process.cwd(), { interactive: process.stdin.isTTY === true });
       case "sessions":
         return (await import("./commands/sessions.js")).sessionsCommand(rest);
       case "repl":
@@ -864,7 +883,7 @@ async function main(): Promise<number> {
       case "how":
         return (await import("./commands/dictionary.js")).how(rest);
       case "why":
-        return (await import("./commands/dictionary.js")).why(rest);
+        return (await import("./commands/dictionary.js")).why(rest, { interactive: process.stdin.isTTY === true });
       case "teach":
         return (await import("./commands/teach.js")).teach(rest);
       case "digest":
@@ -917,6 +936,11 @@ async function main(): Promise<number> {
           case "session-start":
             if (parsed.kind === "session-start") {
               return runSessionStart();
+            }
+            break;
+          case "session-rules":
+            if (parsed.kind === "session-rules") {
+              return (await import("./commands/session-rules.js")).sessionRulesCommand(parsed.action);
             }
             break;
           case "tool-result":

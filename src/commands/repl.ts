@@ -46,7 +46,7 @@ function defaultDispatch(): Record<string, ReplCommandHandler> {
   return {
     recall,
     what,
-    why,
+    why: (argv) => why(argv, { interactive: process.stdin.isTTY === true }),
     how,
     concepts: conceptsCommand,
     concept: conceptsCommand,

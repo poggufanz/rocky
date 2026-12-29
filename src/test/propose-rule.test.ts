@@ -791,7 +791,8 @@ test("CLI proposals json and human lifecycle commands work when agent session en
   ];
   writeFileSync(memory, `${records.map((r) => JSON.stringify(r)).join("\n")}\n`, "utf8");
 
-  const humanEnv: NodeJS.ProcessEnv = { ...process.env, ROCKY_HOME: home };
+  // What rockyd sets for an action a person confirmed in Rocky Desk.
+  const humanEnv: NodeJS.ProcessEnv = { ...process.env, ROCKY_HOME: home, ROCKY_DESK_ACTION: "1" };
   delete humanEnv.ROCKY_AGENT_SESSION;
   delete humanEnv.ROCKY_WRAPPED_AGENT;
 

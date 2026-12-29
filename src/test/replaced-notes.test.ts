@@ -371,7 +371,7 @@ describe("owner notes without a file", () => {
       const shown = await call("search_knowledge", {}, [label, model, newer]);
       assert.deepEqual(ids(shown.repoIndex), ["label", "model", "newer-model"]);
       assert.deepEqual(shown.repoIndex?.[0], {
-        id: "newer-model", tier: "human", anchorStatus: "unanchored",
+        id: "newer-model", tier: "human",
         attribution: "Recorded by a person", files: [], summary: "Owner rule newer-model",
       });
       assert.equal(shown.counts?.activeRules, 3);

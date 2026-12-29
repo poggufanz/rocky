@@ -46,6 +46,12 @@ if (process.env.ROCKY_AGENT_SESSION || process.env.ROCKY_WRAPPED_AGENT) {
   process.exit(1);
 }
 
+// Without a terminal the real CLI also needs the marker rockyd sets for Desk clicks.
+if (process.env.ROCKY_DESK_ACTION !== "1") {
+  console.error("rocky: Only a human can change the status of a recorded reason. Run this in a terminal.");
+  process.exit(1);
+}
+
 if (args[0] === "why" && (args[1] === "--accept" || args[1] === "--retire")) {
   const id = args[2];
   const before = state.pending.length + state.stale.length;
