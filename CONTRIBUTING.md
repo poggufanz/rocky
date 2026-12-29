@@ -29,7 +29,9 @@ node scripts/test.mjs file-transaction hook-block
 
 Filters match substrings of the compiled test paths, so `mcp-server`, `setup-claude-code`, and `harnesses/registry.test.js` all work. If no path matches, the runner exits before rebuilding. A focused run checks the selected tests, their imports, shared helpers, and all production sources. It can miss type errors in unrelated tests. Run the full `npm test` before you push.
 
-One warning that will save you an hour: never pipe a test command into `head`, `grep | head`, or anything else that exits early. The runner deletes `.test-dist` in a `finally` block, so SIGPIPE kills it mid-run and every later run reports `MODULE_NOT_FOUND` and failures that aren't real. Redirect to a log file and read the log.
+To rerun the same tests in a trusted local checkout, use `node scripts/test.mjs --reuse fingerprint` on each run. The first run keeps the build in `dist/` and `.test-dist/`. Later runs check the selection, source files, dependencies, build configuration and generated files before reusing it. Tests run in fresh processes every time. Setting `CI`, `NODE_OPTIONS` or `NODE_PATH` disables reuse, as do linked build inputs. Ordinary focused runs and `npm test` always rebuild and remove `.test-dist/` afterward.
+
+Run one build or test command per checkout at a time because they share the output directories. Redirect output to a log file before searching it. Piping directly into `head` or another command that exits early can interrupt the runner while tests are still reading their files.
 
 To try a change by hand:
 
