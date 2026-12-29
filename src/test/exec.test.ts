@@ -1,4 +1,5 @@
 import { test } from "node:test";
+import { spawnSync } from "node:child_process";
 import assert from "node:assert/strict";
 import { StringDecoder } from "node:string_decoder";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -146,6 +147,67 @@ test("createTailBuffer caps the in-progress partial line as it accumulates acros
   const tail = buf.end();
   assert.equal(tail.length, 1);
   assert.equal(Buffer.byteLength(tail[0], "utf8"), maxLineBytes);
+});
+
+test("runProcess respects slow stdout and stderr sinks without ending them or losing diagnostic tails", () => {
+  // Replace the two destinations in a separate process so node:test's
+  // own binary reporter always has exclusive use of this process's stdout.
+  const moduleUrl = new URL("../core/exec.js", import.meta.url).href;
+  const probe = `
+    import assert from "node:assert/strict";
+    import { Writable } from "node:stream";
+    import { runProcess } from ${JSON.stringify(moduleUrl)};
+    const size = 1024 * 1024;
+    function attachSink(name, closeEarly) {
+      const chunks = [];
+      const sink = new Writable({
+        highWaterMark: 1,
+        write(chunk, encoding, done) {
+          chunks.push(chunk);
+          if (closeEarly) this.destroy();
+          setImmediate(done);
+        },
+      });
+      const write = sink.write.bind(sink);
+      let overrun = false;
+      sink.write = (...args) => {
+        if (sink.writableNeedDrain) overrun = true;
+        return write(...args);
+      };
+      Object.defineProperty(process, name, { value: sink });
+      return async (byte) => {
+        for (const event of ["drain", "close", "finish"]) {
+          assert.equal(sink.listenerCount(event), 0, name + " leaked " + event);
+        }
+        if (closeEarly) {
+          assert.equal(chunks.length, 1);
+          return;
+        }
+        assert.equal(sink.writableEnded, false, name + " must stay open");
+        await new Promise((done) => sink.end(done));
+        assert.equal(overrun, false, name + " wrote again before drain");
+        assert.deepEqual(Buffer.concat(chunks), Buffer.alloc(size, byte));
+      };
+    }
+    for (const closeEarly of [false, true]) {
+      const checkOut = attachSink("stdout", closeEarly);
+      const checkErr = attachSink("stderr", closeEarly);
+      const result = await runProcess(process.execPath, {
+        shell: false, captureStdout: true, maxLineBytes: 32,
+        args: ["-e", "process.stdout.write(Buffer.alloc(1048576, 65)); process.stderr.write(Buffer.alloc(1048576, 66)); process.exitCode = 17;"],
+      });
+      assert.equal(result.code, 17);
+      assert.equal(result.stdout, "A".repeat(32));
+      assert.equal(result.stderr, "B".repeat(32));
+      await checkOut(65);
+      await checkErr(66);
+    }
+  `;
+  const probeResult = spawnSync(process.execPath, ["--input-type=module", "-e", probe], {
+    encoding: "utf8", timeout: 20_000,
+  });
+  assert.ifError(probeResult.error);
+  assert.equal(probeResult.status, 0, probeResult.stderr);
 });
 
 test("runProcess: nonzero exit with stderr", async () => {
