@@ -27,7 +27,7 @@ node scripts/test.mjs setup-codex
 node scripts/test.mjs file-transaction hook-block
 ```
 
-The filter matches test filenames, so `mcp-server`, `setup-claude-code`, `documentation`, and the rest all work. Run the full `npm test` before you push regardless.
+Filters match substrings of the compiled test paths, so `mcp-server`, `setup-claude-code`, and `harnesses/registry.test.js` all work. If no path matches, the runner exits before rebuilding. A focused run checks the selected tests, their imports, shared helpers, and all production sources. It can miss type errors in unrelated tests. Run the full `npm test` before you push.
 
 One warning that will save you an hour: never pipe a test command into `head`, `grep | head`, or anything else that exits early. The runner deletes `.test-dist` in a `finally` block, so SIGPIPE kills it mid-run and every later run reports `MODULE_NOT_FOUND` and failures that aren't real. Redirect to a log file and read the log.
 
