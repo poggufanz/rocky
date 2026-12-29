@@ -84,3 +84,17 @@ test("shell assets pass Bash syntax when Bash is available", (t) => {
     assert.equal(result.status, 0, `${asset}: ${result.stderr}`);
   }
 });
+
+test("benchmark CI builds once and runs the same checks as standalone benchmarks", () => {
+  const workflow = readFileSync(join(repoRoot, ".github", "workflows", "benchmarks.yml"), "utf8");
+  const { scripts } = JSON.parse(readFileSync(join(repoRoot, "package.json"), "utf8"));
+  const commands = [...workflow.matchAll(/npm run (build|benchmark:[\w:-]+)\b([^\n]*)/gu)];
+  const suites = ["warm-reads", "attempts", "mcp", "memory-query", "memory-budget"];
+  assert.deepEqual(commands.map(([, name]) => name), ["build", ...suites.map((name) => `benchmark:${name}:built`)]);
+  for (const [, name, options] of commands.slice(1)) {
+    const standalone = name.slice(0, -":built".length);
+    assert.equal(scripts[standalone], `npm run build --silent && npm run ${name} --silent --`);
+    assert.match(scripts[name], /^node /u);
+    assert.match(options, /--silent\b/u, "npm banners would corrupt JSON scorecards");
+  }
+});
