@@ -11,12 +11,12 @@ import {
   MAX_SUPPORTED_MEMORY_RECORDS,
 } from "../dist/core/memory-read.js";
 import { createMemoryQueries } from "../dist/core/memory-query.js";
+import { createFixtureWriter } from "./benchmark-memory-writer.mjs";
 
 const NOW = 1_800_000_000_000;
 const COUNTS = [10_000, 50_000, 250_000];
 const SCALAR_HEAVY_RECORDS = 70;
 const SCALAR_HEAVY_LINE_BYTES = 850 * 1024;
-const WRITE_CHUNK_BYTES = 64 * 1024;
 const WORKER_TIMEOUT_MS = 180_000;
 const SUPPORTED_POST_GC_RSS_LIMIT_BYTES = 150 * 1024 * 1024;
 const DEGRADED_250K_POST_GC_RSS_LIMIT_BYTES = 200 * 1024 * 1024;
@@ -64,43 +64,28 @@ function writeAll(descriptor, value) {
 
 function writeFixture(memoryPath, envelope) {
   const descriptor = openSync(memoryPath, "w");
-  let bytes = 0;
-  let chunk = "";
-  const flush = () => {
-    if (chunk.length === 0) return;
-    const value = Buffer.from(chunk, "utf8");
-    writeAll(descriptor, value);
-    bytes += value.byteLength;
-    chunk = "";
-  };
+  const writer = createFixtureWriter((chunk) => writeAll(descriptor, chunk));
   try {
     if (envelope === "over-cap") {
       // Repeated valid IDs make skipped evidence observable while keeping the
       // fixture small in object terms. The timestamp remains valid JSON.
       const repeated = `${line(0)}\n`;
       const target = MAX_MEMORY_FILE_BYTES + Buffer.byteLength(repeated, "utf8");
-      while (bytes + Buffer.byteLength(chunk, "utf8") < target) {
-        chunk += repeated;
-        if (Buffer.byteLength(chunk, "utf8") >= WRITE_CHUNK_BYTES) flush();
-      }
-      flush();
+      while (writer.bytes < target) writer.append(repeated);
     } else if (envelope === "scalar-heavy") {
       for (let index = 0; index < SCALAR_HEAVY_RECORDS; index += 1) {
-        chunk += `${scalarHeavyLine(index)}\n`;
-        if (Buffer.byteLength(chunk, "utf8") >= WRITE_CHUNK_BYTES) flush();
+        writer.append(`${scalarHeavyLine(index)}\n`);
       }
-      flush();
     } else {
       for (let index = 0; index < envelope; index += 1) {
-        chunk += `${line(index)}\n`;
-        if (Buffer.byteLength(chunk, "utf8") >= WRITE_CHUNK_BYTES) flush();
+        writer.append(`${line(index)}\n`);
       }
-      flush();
     }
+    writer.flush();
   } finally {
     closeSync(descriptor);
   }
-  return bytes;
+  return writer.bytes;
 }
 
 function fixtureHome(root, query) {
