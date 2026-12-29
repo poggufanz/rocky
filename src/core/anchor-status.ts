@@ -316,24 +316,27 @@ function snippetMatchesAnywhere(citation: CodeCitation, file: CachedFileRead): b
   return false;
 }
 
+// The persisted predicate format keeps the first eight distinct values in each list.
+const MAX_PREDICATE_TERMS = 8;
+
 /** Compact canonical predicate signature used both at write time (`rule-gate`) and read time (`anchor-status`). */
 export function extractPredicateSignature(text: string): PredicateSignature | undefined {
   // Strip Rust return arrow `->` and JS/TS fat arrow `=>` so `>` never pollutes comparison operators.
   const cleaned = text.replace(/->|=>/gu, " ");
-  const rawOps = [...cleaned.matchAll(/!==|===|<=|>=|!=|==|%|<|>/gu)].map((m) => {
-    const op = m[0]!;
-    if (op === "===") return "==";
-    if (op === "!==") return "!=";
-    return op;
-  });
-  const operators = rawOps.filter((v, i, all) => all.indexOf(v) === i).slice(0, 8);
-  const constants = [...cleaned.matchAll(/(?<![\w$])(?:0x[\da-f]+|\d+(?:\.\d+)?)(?![\w$])/giu)]
-    .map((m) => m[0]!)
-    .filter((v, i, all) => all.indexOf(v) === i)
-    .slice(0, 8);
+  const operators: string[] = [];
+  for (const [raw] of cleaned.matchAll(/!==|===|<=|>=|!=|==|%|<|>/gu)) {
+    const op = raw === "===" ? "==" : raw === "!==" ? "!=" : raw;
+    if (!operators.includes(op)) operators.push(op);
+    if (operators.length === MAX_PREDICATE_TERMS) break;
+  }
   const negated = /(?<![=!])!\s*(?:\(|[A-Za-z_$])/u.test(cleaned)
     || /(?<!\b(?:do|does|did|must|should|would|could|will|can|is|are|was|were|has|have|had)\s+)\bnot\s*(?:\(|[A-Za-z_$])/iu.test(cleaned);
   if (operators.length === 0 && !negated) return undefined;
+  const constants: string[] = [];
+  for (const [value] of cleaned.matchAll(/(?<![\w$])(?:0x[\da-f]+|\d+(?:\.\d+)?)(?![\w$])/giu)) {
+    if (!constants.includes(value)) constants.push(value);
+    if (constants.length === MAX_PREDICATE_TERMS) break;
+  }
   const boundary = operators.find((v) => v === "<" || v === "<=" || v === ">" || v === ">=");
   const divisibility = cleaned.match(/%\s*([\d.]+)/u)?.[1];
   const equality = operators.find((v) => v === "==" || v === "!=");

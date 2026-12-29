@@ -8,6 +8,7 @@ import {
   computeFileAnchor,
   driftRank,
   evaluateRationaleStanding,
+  extractPredicateSignature,
   findExclusiveQuantifier,
   foldRationaleLifecycle,
   hasExclusiveQuantifier,
@@ -37,6 +38,27 @@ function makeRec(overrides: Partial<RationaleRecord> = {}): RationaleRecord {
     ...overrides,
   };
 }
+
+describe("predicate signatures", () => {
+  it("keeps the first eight distinct constants and still reads later operators and divisors", () => {
+    const tail = Array.from({ length: 2_000 }, (_, i) => i + 100).join(", ");
+    const text = `value => [0, 0, 2, 2, 3.5, 0xA, 0xa, 6, 7, 8, ${tail}].includes(value)
+      && value !== 0 && value != 2 && value === 3 && value == 4
+      && value >= 5 && value < 9 && value % 17 == 0 && !disabled`;
+    assert.deepEqual(extractPredicateSignature(text), {
+      operators: ["!=", "==", ">=", "<", "%"],
+      constants: ["0", "2", "3.5", "0xA", "0xa", "6", "7", "8"],
+      negated: true, polarity: "negative", boundary: ">=", divisibility: "17", equality: "!=",
+    });
+  });
+
+  it("distinguishes an operator-free list from an expression with only negation", () => {
+    assert.equal(extractPredicateSignature("fn list() -> Vec { 1, 2, 3 } // must not change"), undefined);
+    assert.deepEqual(extractPredicateSignature("n => not contains(id3, $4, 5, 5)"), {
+      operators: [], constants: ["5"], negated: true, polarity: "negative",
+    });
+  });
+});
 
 describe("anchor-status engine (M1-A)", () => {
   it("detects exclusive quantifiers and test file paths deterministically", () => {
