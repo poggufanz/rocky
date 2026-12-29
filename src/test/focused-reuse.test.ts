@@ -10,8 +10,9 @@ import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 
 function fixture(t: TestContext) {
-  const root = mkdtempSync(join(tmpdir(), "rocky focused reuse "));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const parent = mkdtempSync(join(tmpdir(), "rocky focused reuse "));
+  const root = join(parent, "checkout");
+  t.after(() => rmSync(parent, { recursive: true, force: true }));
   function write(name: string, text: string) {
     const path = join(root, name);
     mkdirSync(dirname(path), { recursive: true });
@@ -44,7 +45,7 @@ function fixture(t: TestContext) {
     fs.copyFileSync("src/test/alpha.test.ts", ".test-dist/test/alpha.test.js");
     if (process.env.FAIL_COMPILE) process.exit(17);
   `);
-  return { root, write };
+  return { parent, root, write };
 }
 
 test("focused reuse checks all selected paths, build inputs and both output trees", async (t) => {
@@ -95,7 +96,7 @@ test("focused reuse checks all selected paths, build inputs and both output tree
 });
 
 test("only explicit focused reuse skips compilation and every invocation still runs tests", (t) => {
-  const { root, write } = fixture(t);
+  const { parent, root, write } = fixture(t);
   function run(args: string[], env = {}, expected = 0) {
     const result = spawnSync(process.execPath, ["scripts/test.mjs", ...args], {
       cwd: root, encoding: "utf8",
@@ -109,6 +110,8 @@ test("only explicit focused reuse skips compilation and every invocation still r
   const args = ["--reuse", "alpha"];
   const events = () => readFileSync(join(root, "events"), "utf8");
   run(args);
+  run(["--reuse"], {}, 1);
+  run(["--reuse", "does-not-exist"], {}, 1);
   run(args);
   assert.equal(events(), "build test test ");
   write(".test-dist/test/alpha.test.js", 'throw Error("stale code ran");');
@@ -123,5 +126,13 @@ test("only explicit focused reuse skips compilation and every invocation still r
   run(args, { CI: "true" });
   assert.ok(events().endsWith("build build test build test "));
   assert.equal(existsSync(join(root, ".test-dist")), false);
-  run(["--reuse"], {}, 1);
+  run(args);
+  assert.equal(existsSync(join(root, ".test-dist", ".focused-build")), true);
+  // TypeScript automatically discovers ambient declarations above the checkout.
+  mkdirSync(join(parent, "node_modules", "@types", "external"), { recursive: true });
+  writeFileSync(join(parent, "node_modules", "@types", "external", "index.d.ts"), "declare const x: number;");
+  const before = events();
+  run(args);
+  assert.equal(events(), before + "build test ");
+  assert.equal(existsSync(join(root, ".test-dist")), false);
 });

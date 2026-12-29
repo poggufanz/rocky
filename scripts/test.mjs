@@ -63,10 +63,12 @@ function compile(focus) {
   copyShellAssets(join(packageRoot, "src", "shell"), join(testDist, "shell"));
 }
 
-let keepBuild = false;
+// An invalid --reuse selection should leave the last verified build intact.
+let keepBuild = reuse;
 try {
   if (reuse && !filters.some(Boolean)) throw new Error("--reuse requires a test filter");
   const focus = filters.length > 0 ? focusedTests(packageRoot, filters) : undefined;
+  keepBuild = false;
   const cache = reuse ? focusedBuildCache(packageRoot, focus.selected) : undefined;
   if (cache?.current()) {
     console.log("[test] reusing verified focused build");

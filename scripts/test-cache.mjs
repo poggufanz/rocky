@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
 import { lstatSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
+// Keep in sync with the compiler roots, build scripts and their local imports.
 const inputs = [
   "src", "node_modules", "package.json", "package-lock.json",
   "tsconfig.json", "tsconfig.build.json", "tsconfig.test.json",
@@ -39,9 +40,18 @@ function digest(root, paths, context) {
 export function focusedBuildCache(root, selected, env = process.env) {
   // Preloads and extra module roots can introduce inputs outside this checkout.
   if (env.CI || env.NODE_OPTIONS || env.NODE_PATH) return undefined;
-  const key = () => digest(root, inputs, [
-    root, selected, process.execPath, process.version, process.platform, process.arch,
-  ]);
+  const key = () => {
+    // Module resolution and automatic @types discovery can reach dependencies
+    // outside our input tree. Check again before signing a new build.
+    for (let path = root; path !== dirname(path); path = dirname(path)) {
+      if (lstatSync(join(dirname(path), "node_modules"), { throwIfNoEntry: false })) {
+        throw new Error("Cannot verify dependencies above the checkout.");
+      }
+    }
+    return digest(root, inputs, [
+      root, selected, process.execPath, process.version, process.platform, process.arch,
+    ]);
+  };
   let before;
   try {
     before = key();
