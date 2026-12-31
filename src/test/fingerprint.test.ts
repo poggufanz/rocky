@@ -251,6 +251,21 @@ test("fillRawCommandTokens keeps a path segment retrievalTokens would mask", () 
   assert.ok(winAndUnicode.has("index.ts"));
 });
 
+test("raw command paths bound volatile numeric chains without hiding semantic numbers", () => {
+  const cases: [string, string[]][] = [
+    ["node /src/file.ts:417:821/worker 513,828/port 8081", ["8081", "port", "#", "worker", "file.ts", "file", "src", "node"]],
+    ["type C:\\build\\job-id=123-456\\line ४२\\feature-771.ts", ["feature-771.ts", "feature", "771", "#", "line", "#-", "job-id", "job", "build", "type"]],
+    ["node /pid/441/process id=17.32/trace-42", ["trace-42", "trace", "#", "process", "441", "pid", "node"]],
+    ["node /one/.ts:422/1234/worker95", ["#", "worker", "1234", "one", "node"]],
+    ["node /dir/job:4123/https://example.com/pid=5019/2025/234", ["<url>", "#", "job", "dir", "node"]],
+  ];
+  for (const [command, expected] of cases) {
+    const tokens = new Set<string>();
+    fillRawCommandTokens(command, tokens);
+    assert.deepEqual([...tokens], expected, command);
+  }
+});
+
 test("appendRetrievalTokens matches retrievalTokens without clearing caller sets", () => {
   const bag = new Set<string>(["preexisting-token"]);
   const inputs = [

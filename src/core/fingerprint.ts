@@ -520,7 +520,12 @@ export function fillRawCommandTokens(cmd: string, target: Set<string>): void {
   const isAscii = !NON_ASCII.test(clean);
   const nfc = isAscii ? clean : clean.normalize("NFC");
   const prepared = maskCommonVolatile(nfc.trim(), { maskPaths: false });
-  const normalized = maskNumbers(prepared, "retrieval").replace(/\s+/gu, " ").toLowerCase();
+  // A path separator ends every volatile label, source location and number
+  // chain. Avoid re-reading the entire command prefix for each directory
+  // number. URL, timestamp and digest masking already ran on the whole line.
+  const masked = prepared.replace(/[^/\\]+/gu, (part) =>
+    part.includes(":") || SIMPLE_RETRIEVAL_VOLATILE.test(part) ? maskNumbers(part, "retrieval") : part);
+  const normalized = masked.replace(/\s+/gu, " ").toLowerCase();
   const re = isAscii ? TOKEN_ASCII : TOKEN;
   re.lastIndex = 0;
   const matches: string[] = [];
