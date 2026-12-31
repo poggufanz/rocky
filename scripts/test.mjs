@@ -4,10 +4,12 @@ import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
 import { copyShellAssets } from "./copy-assets.mjs";
 import { findTests, focusedTests } from "./test-files.mjs";
+import { focusedBuildCache } from "./test-cache.mjs";
 
 const packageRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
 const testDist = join(packageRoot, ".test-dist");
-const filters = process.argv.slice(2);
+const reuse = process.argv[2] === "--reuse";
+const filters = process.argv.slice(reuse ? 3 : 2);
 
 class CommandFailed extends Error {
   constructor(status) {
@@ -40,8 +42,7 @@ function run(file, args) {
   if (result.status !== 0) throw new CommandFailed(result.status ?? 1);
 }
 
-try {
-  const focus = filters.length > 0 ? focusedTests(packageRoot, filters) : undefined;
+function compile(focus) {
   run(process.execPath, [join(packageRoot, "scripts", "build.mjs")]);
   rmSync(testDist, { recursive: true, force: true });
   let project = join(packageRoot, "tsconfig.test.json");
@@ -60,6 +61,22 @@ try {
   // path itself. See src/test/shell-assets-fixture.ts for the read-only
   // verification every consumer does instead of writing.
   copyShellAssets(join(packageRoot, "src", "shell"), join(testDist, "shell"));
+}
+
+// An invalid --reuse selection should leave the last verified build intact.
+let keepBuild = reuse;
+try {
+  if (reuse && !filters.some(Boolean)) throw new Error("--reuse requires a test filter");
+  const focus = filters.length > 0 ? focusedTests(packageRoot, filters) : undefined;
+  keepBuild = false;
+  const cache = reuse ? focusedBuildCache(packageRoot, focus.selected) : undefined;
+  if (cache?.current()) {
+    console.log("[test] reusing verified focused build");
+  } else {
+    compile(focus);
+    cache?.save();
+  }
+  keepBuild = Boolean(cache);
   const selected = focus?.selected ?? findTests(join(testDist, "test"), ".test.js").sort();
   if (selected.length === 0) throw new Error(`no tests match: ${filters.join(", ")}`);
   run(process.execPath, ["--test", ...selected]);
@@ -93,5 +110,5 @@ try {
   if (!(error instanceof CommandFailed)) console.error(error);
   process.exitCode = error instanceof CommandFailed ? error.status : 1;
 } finally {
-  rmSync(testDist, { recursive: true, force: true });
+  if (!keepBuild) rmSync(testDist, { recursive: true, force: true });
 }
